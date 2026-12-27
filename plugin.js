@@ -643,7 +643,7 @@ function runRelay(ctx, registry, links, changed, runtime) {
 
 
 const packageName = 'hermes-linked-work'
-const packageVersion = '0.9.0'
+const packageVersion = '0.10.0'
 const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -795,6 +795,8 @@ async function scanProfile(host,settings,target,source) {
         updateTarget:plugin.update_target || plugin.catalog_sha || null}
       if (plugin.key!==packageName || plugin.name!==packageName) return {...item,state:'ambiguous'}
       if (plugin.status==='disabled') return {...item,state:'disabled'}
+      // The gateway's toggle has no expected-status or revision guard. Keep
+      // already present, inactive code on the explicit manual review path.
       if (plugin.status==='not enabled') return {...item,state:'enable',selected:true}
       if (plugin.status!=='enabled') return {...item,state:'review'}
       let caps
@@ -1650,7 +1652,9 @@ function createRuntime(host,context,changed,files) {
     return changes
   }
   const skipKey='setup-skipped-v1',writeKey='setup-pending-v1'
-  const skipped=new Set(storage.get(skipKey,[]) || [])
+  // Per-address overrides avoid clobbering another window's simultaneous skips.
+  const skipSlot=key=>'skip-profile-v2-'+key
+  const omitted=key=>storage.get(skipSlot(key),null) ?? (storage.get(skipKey,[]) || []).includes(key)
   const pending=()=>storage.get(writeKey,{}) || {}
   const rememberWrites=value=>{
     if(storage.set(writeKey,value)===false)throw Error('Could not save setup progress.')
@@ -1744,9 +1748,77 @@ function createRuntime(host,context,changed,files) {
     }}
   const launches=launchWindow(state)
   state.claimLaunch=launches.claim
+  // A single, explicit decision supersedes old per-device grants, even for
+  // offline devices. Turning it off must not resurrect those older grants.
+  const scopeKey='everywhere-v1'
+  const scopeDecision=()=>storage.get(scopeKey,null)
+  const everywhere=()=>{
+    const grant=scopeDecision()
+    return grant?.id && grant.digest && grant.sha ? grant : undefined
+  }
+  state.everywhere=everywhere
+  const saveScope=value=>{
+    if(storage.set(scopeKey,value)===false)throw Error('Could not save automatic setup.')
+    launches.clear();starting.clear();changed()
+  }
+  state.disableEverywhere=()=>saveScope({id:crypto.randomUUID()})
+  const settled=()=>alive && !failed && !lagging.size && settings.enabled() && !state.busy() &&
+    inspectedSource===sourceKey() && inspectedPolicy===policyKey()
+  let offer
+  state.reviewEverywhere=async()=>{
+    if(!settled())throw Error('Check the connected profiles first.')
+    const generation=scopeDecision()?.id,sourceChoice=sourceKey(),policy=policyKey()
+    const source=settings.source() || await distributionFor(host,snapshot)
+    // Inspect from a local profile, including when every worker is ready.
+    // A remote worker cannot choose the revision or capability disclosure.
+    const local=targetsOf(snapshot).find(t=>t.route.mode==='local' && settings.allows(t.install,t.route.targetProfile))
+    if(!source || !local)throw Error('Connect a local profile and check the package source in Advanced.')
+    await verify(host,local)
+    if(!settled() || sourceChoice!==sourceKey() || policy!==policyKey())throw Error('Settings changed. Review again.')
+    const review=await checkPackage(host,local,source)
+    if(!review || review.notice)throw Error('Cannot verify this release. Check the source in Advanced.')
+    const digest=await fingerprint(review)
+    const preview={review}
+    offer={preview,generation,sourceChoice,policy,digest,sha:review.sha}
+    return preview
+  }
+  state.enableEverywhere=async preview=>{
+    const current=offer
+    if(!current || current.preview!==preview || !settled() || current.generation!==scopeDecision()?.id ||
+      current.sourceChoice!==sourceKey() || current.policy!==policyKey())throw Error('Settings changed. Review again.')
+    offer=null
+    saveScope({id:crypto.randomUUID(),sha:current.sha,digest:current.digest})
+    await scan()
+  }
+  // Mark an address before a write, not when it first appears. Offline or
+  // starting profiles can join later; failures and removals need manual review.
+  const handledKey=key=>'everywhere-handled-v1-'+key
+  const handled=(key,grant)=>{
+    const prior=storage.get(handledKey(key),null)
+    return prior==='manual' || prior===grant.id
+  }
+  function markHandled(key,grant){
+    if(storage.set(handledKey(key),grant.id)===false)throw Error('Could not record automatic setup.')
+  }
+  const markManual=key=>{
+    if(storage.set(handledKey(key),'manual')===false)throw Error('Could not record setup progress.')
+  }
+  async function setupEverywhere(grant){
+    if(!settled())return
+    const expected=revision,inventory=rows,eligible=[]
+    for(const row of inventory){
+      if(!row.route || !row.selected || row.state!=='install' || !row.review || row.review.notice)continue
+      const key=address(row)
+      if(handled(key,grant) || omitted(key) || pending()[key])continue
+      if(row.review.sha===grant.sha && await fingerprint(row.review)===grant.digest)eligible.push(row)
+      if(!settled() || inventory!==rows || grant.id!==everywhere()?.id)return
+    }
+    if(eligible.length)await apply(expected,eligible,[],grant)
+  }
   const futureKey=install=>'future-profiles-v1-'+install
   const decision=install=>storage.get(futureKey(install),null)
   const autoProfiles=install=>{
+    if(scopeDecision())return
     const grant=decision(install)
     return grant?.id && !grant.revoked?grant:undefined
   }
@@ -1777,6 +1849,8 @@ function createRuntime(host,context,changed,files) {
     if(known.size!==before)saveFuture(install,{...grant,known:[...known]})
   }
   async function setupNewProfiles(fresh){
+    const grant=everywhere()
+    if(grant)return setupEverywhere(grant)
     const waiting=new Map(starting)
     starting.clear()
     if(!alive || failed || !settings.enabled() || lagging.size || applying || scanning)return
@@ -1786,7 +1860,7 @@ function createRuntime(host,context,changed,files) {
       const key=address(row),prior=waiting.get(key)
       const grant=fresh.get(key) || (prior && prior.until>Date.now() && sameRoute(prior.row,row) &&
         prior.source===sourceKey() && prior.policy===policyKey() && prior.grant)
-      if(!grant || writes[key] || grant.id!==autoProfiles(row.install)?.id || skipped.has(key))continue
+      if(!grant || writes[key] || grant.id!==autoProfiles(row.install)?.id || omitted(key))continue
       if(row.state==='unavailable'){
         starting.set(key,prior || {row,grant,source:sourceKey(),policy:policyKey(),until:Date.now()+90000})
         continue
@@ -1803,8 +1877,7 @@ function createRuntime(host,context,changed,files) {
     if(state.busy() || !alive)return
     if(rows[index]?.route){
       const target=address(rows[index])
-      if(selected)skipped.delete(target);else skipped.add(target)
-      if(storage.set(skipKey,[...skipped])===false){failed=true;changed();return}
+      if(storage.set(skipSlot(target),!selected)===false){failed=true;changed();return}
     }
     update(rows.map((r,i)=>i===index && ['install','enable','disabled','update'].includes(r.state)
       ?{...r,selected:!!selected,explicit:r.state==='disabled' && !!selected}:r))
@@ -1900,7 +1973,9 @@ function createRuntime(host,context,changed,files) {
         const previous=pending(),writes={...previous}
         for(const row of probed)if(row.route){
           const key=address(row)
-          const prior=writes[key]
+          const prior=writes[key],grant=everywhere()
+          if(prior)markManual(key)
+          else if(grant && !handled(key,grant) && (readyRow(row) || row.state==='disabled'))markHandled(key,grant)
           if(prior && readyRow(row)){
             if(prior.sha && prior.sha!==row.revision)Object.assign(row,{state:'changed',selected:false})
             delete writes[key]
@@ -1922,7 +1997,7 @@ function createRuntime(host,context,changed,files) {
         if(JSON.stringify(writes)!==JSON.stringify(previous))rememberWrites(writes)
         const publish=inventory=>{
           snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false
-          update(inventory.map(r=>r.selected && skipped.has(address(r))?{...r,selected:false,explicit:false}:r))
+          update(inventory.map(r=>r.selected && omitted(address(r))?{...r,selected:false,explicit:false}:r))
         }
         let reviewed=probed
         if(probed.some(r=>r.state==='source')){
@@ -1959,8 +2034,13 @@ function createRuntime(host,context,changed,files) {
     if(!captured.length)return
     const optIns=scope?[]:future.filter(row=>captured.includes(row)).map(row=>[row,decision(row.install)?.id])
     if(!grants)launches.clear()
-    const permitted=(install,profile)=>!grants || (!lagging.size && !!autoProfiles(install)?.id &&
-      grants.get(JSON.stringify([install,profile]))===autoProfiles(install).id)
+    const permitted=(install,profile)=>{
+      if(!grants)return true
+      const key=JSON.stringify([install,profile])
+      if(lagging.size || omitted(key))return false
+      if(grants.id)return everywhere()?.id===grants.id
+      return !!autoProfiles(install)?.id && grants.get(key)===autoProfiles(install).id
+    }
     const publish=result=>{
       const replacements=new Map(captured.map((row,i)=>[row,result[i]]))
       update(inventory.map(row=>replacements.get(row) || row))
@@ -1974,7 +2054,11 @@ function createRuntime(host,context,changed,files) {
         if(!grants)rememberProfiles(row.install)
         // Preflight awaited the gateway. Recheck shared progress at dispatch.
         const writes=pending()
-        if(writes[key])return false
+        // Restrict writes here, not in allows(): the post-install inventory
+        // must still verify activation. A crash or timeout stays manual even
+        // if the user later renews the fleet-wide grant.
+        if(writes[key] || (grants?.id && handled(key,grants)))return false
+        markManual(key)
         const marker={id:crypto.randomUUID(),action,time:Date.now(),
           sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}
         rememberWrites({...writes,[key]:marker})
@@ -2667,7 +2751,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.9.0',
+  version: '0.10.0',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
@@ -2751,12 +2835,8 @@ function SetupList({runtime,compact=false,scope}) {
   const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[JSON.stringify(r.review),r.review])).values()]
   const label=selected.every(r=>r.state==='update')?'Update':'Enable'
   const issue=runtime.failed()?'Could not refresh the connected profiles. Check your connection.':null
-  const [future,setFuture]=useState([])
-  const eligible=compact?[]:[...new Map(selected.filter(r=>r.state==='install' && r.review && !r.review.notice &&
-    runtime.autoProfiles(r.install)?.sha!==r.review.sha).map(r=>[r.install,r])).values()]
-  const optIns=eligible.filter(row=>future.includes(row))
   const caption=row=>setupLabel(runtime.fleet().sources,row)
-  const apply=()=>void runtime.apply(revision,scope,optIns).catch(()=>warn('Review the setup results and check again.'))
+  const apply=()=>void runtime.apply(revision,scope).catch(()=>warn('Review the setup results and check again.'))
   const count=selected.length
   const containsActions=rows.some(setupActionable)
   const visible=setupRows(rows,compact)
@@ -2782,11 +2862,6 @@ function SetupList({runtime,compact=false,scope}) {
       r.notice && h('span',null,r.notice))),
     rows.some(r=>r.state==='source') && h('div',{style:line},title('Choose a release source','Install from a Git source or select it in Linked Work settings.'),
       compact && ghost('Settings',openSettings)),
-    ...eligible.map(row=>h('label',{key:row.install,style:{...line,flexWrap:'nowrap'}},
-      h(Checkbox,{checked:future.includes(row),disabled:busy,'aria-label':'Auto-setup on '+caption(row),
-        onCheckedChange:v=>setFuture(old=>v===true?[...old,row]:old.filter(r=>r!==row))}),
-      title('Set up new profiles on '+caption(row),
-        `Automatically install and enable this exact release (${row.review.sha.slice(0,10)}). Skipped or disabled profiles stay untouched.`))),
     count>0 && h('div',{style:{...note,padding:'6px 16px'}},runtime.settings.read().deviceNames===true?
       'Agents can ask for the names of selected profiles. Change in Advanced.':
       'Device discovery is off. You can still name a destination in chat.'),
@@ -2846,7 +2921,8 @@ function LinkedFooter({runtime,registry}) {
         h('div',{role:'status',style:{color:attention?color:'inherit',fontWeight:500}},state),
         enabled && h('div',{style:{color:muted}},plural(online,'device')+' online · '+plural(rows.filter(r=>r.route && r.state!=='excluded').length,'profile')),
         enabled && detail && h('div',{style:{color:muted}},detail),
-        enabled && trusted>0 && h('div',{style:{color:muted}},'Auto-setup on '+plural(trusted,'device'))),
+        enabled && (runtime.everywhere()?h('div',{style:{color:muted}},'Automatic setup everywhere'):
+          trusted>0 && h('div',{style:{color:muted}},'Auto-setup on '+plural(trusted,'device')))),
       h(ThreadBack,{runtime,registry,close}),
       h(Button,{variant:'secondary',size:'sm',style:{width:'100%'},onClick:()=>{close();openSettings()}},icon('settings-gear'),'Open settings')))
 }
@@ -2865,6 +2941,58 @@ function ThreadBack({runtime,registry,close}) {
       else warn('The linked connection changed. Reconnect and try again.')
     },{title:'Open coordinating chat · '+back.route.targetProfile}))
   return null
+}
+
+function EverywhereSwitch({runtime}) {
+  const [preview,setPreview]=useState(null),[checking,setChecking]=useState(false)
+  const [problem,setProblem]=useState('')
+  const grant=runtime.everywhere(),review=preview?.review
+  const toggle=async on=>{
+    setProblem('');setPreview(null)
+    try {
+      if(!on){runtime.disableEverywhere();return}
+      setChecking(true);setPreview(await runtime.reviewEverywhere())
+    } catch {setProblem('Could not verify the package. Check your local connection and the plugin source in Advanced.')}
+    finally {setChecking(false)}
+  }
+  const confirm=async()=>{
+    setPreview(null)
+    try {await runtime.enableEverywhere(preview)}
+    catch {setProblem('Could not save this decision. Check settings and review again.')}
+  }
+  const label='Automatically enable everywhere'
+  return h('div',null,
+    h('div',{style:flatRow},title(label,checking?'Verifying the release…':grant?
+      `On for current and future profiles · ${grant.sha.slice(0,10)}. Turn off to stop future setup.`:
+      'Set up Linked Work on existing and new profiles, including devices you connect later.'),
+      h(Switch,{'aria-label':label,checked:!!grant,disabled:!grant && (checking || runtime.busy() || !!preview),
+        onCheckedChange:v=>void toggle(v)})),
+    problem && h('p',{role:'alert',style:note},problem),
+    review && !grant && h('section',{'aria-label':'Confirm automatic setup',style:{...panelBox,padding:16,marginTop:0}},
+      h('strong',null,'Enable on current and future devices?'),
+      h('p',{style:{marginBlock:8}},'This Desktop will install and enable the release below without asking again, including on new gateways and when devices reconnect. Only continue if you manage these devices.'),
+      h('div',{style:{...note,marginBlock:10}},
+        h('div',null,review.fields.identifier || 'Hermes catalog · '+review.fields.catalog_name),
+        h('code',null,review.sha),
+        review.capabilities.length>0 && h('div',null,'Capabilities: ',review.capabilities.join(', '))),
+      h('p',{style:note},'Skipped, excluded and inactive profiles stay off. This replaces per-device setup rules. No automatic updates, file sharing or permission changes.'),
+      h('div',{style:{...flex,marginTop:14,justifyContent:'flex-end'}},ghost('Cancel',()=>setPreview(null)),
+        h(Button,{size:'sm',disabled:runtime.busy(),onClick:()=>void confirm()},'Enable everywhere'))))
+}
+
+function ProfileSummary({runtime}) {
+  const profiles=runtime.rows().filter(r=>r.route),sources=runtime.fleet().sources
+  const ready=profiles.filter(r=>readyRow(r) && r.state!=='update').length
+  const offline=sources.filter(s=>!s.reachable).length
+  const status=runtime.failed() || runtime.pendingPolicies()?'Check settings':runtime.applying()?'Setting up…':
+    runtime.busy()?'Checking…':offline?plural(offline,'device')+' offline':
+    !profiles.length?'No connected profiles':ready===profiles.length?'All ready':ready+' ready'
+  return h('details',{style:{borderTop:border}},
+    h('summary',{style:{cursor:'pointer',paddingBlock:14}},
+      h('span',{style:{fontWeight:550}},'Profiles and devices'),
+      h('span',{style:{...note,marginInlineStart:16}},
+        [plural(sources.length,'device'),plural(profiles.length,'profile'),status].join(' · '))),
+    h(SetupList,{runtime}))
 }
 
 function LinkedSettings({runtime,legacy}) {
@@ -2886,23 +3014,24 @@ function LinkedSettings({runtime,legacy}) {
   return h('section',{style:{maxWidth:680,margin:'12px 0',paddingBottom:30,fontSize:14}},
     h('div',{style:{...flatRow,borderTop:'none'}},title('Linked Work','Start and follow tasks from an ordinary chat. Each profile keeps its permissions.'),
       h(Switch,{checked:enabled,disabled:busy,'aria-label':'Enable Linked Work',onCheckedChange:v=>void change(()=>runtime.setEnabled(v))})),
+    enabled && h(EverywhereSwitch,{runtime}),
     problem && h('p',{role:'alert',style:note},problem),
     runtime.pendingPolicies()>0 && h('div',{role:'status',style:line},
       title('Permissions unconfirmed',`Waiting for ${plural(runtime.pendingPolicies(),'profile')}. Desktop will check again without granting access.`),
       ghost('Check now',()=>void runtime.scan(),{disabled:runtime.busy()})),
     sources.some(s=>!s.reachable) && h('p',{style:note},'Offline devices may still be working. Reconnect to confirm settings.'),
     enabled && h('div',null,
-      h('p',{style:note},'Text tasks work without an install on the worker. Set up profiles here for projects and handover.'),
-      ...sources.filter(s=>s.installId).map(s=>h('div',{key:s.connectionId,style:flatRow},icon('device-desktop'),
-        title(setupLabel(sources,s),s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
-        h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+setupLabel(sources,s),
-          onCheckedChange:v=>void change(()=>runtime.exclude(s.installId,!v))}))),
-      ...sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).map(s=>
-        h('div',{key:'future-'+s.connectionId,style:flatRow},icon('git-merge'),
-          title('Auto-setup on '+setupLabel(sources,s),'Enabled for new profiles · release '+runtime.autoProfiles(s.installId).sha.slice(0,10)),
-          ghost('Turn off',()=>void change(()=>runtime.revokeAutoProfiles(s.installId)),{'aria-label':'Turn off auto-setup on '+setupLabel(sources,s)}))),
-      h(SetupList,{runtime}),
-      h('details',{style:{paddingBlock:12}},h('summary',{style:{cursor:'pointer'}},'Advanced'),
+      h(ProfileSummary,{runtime}),
+      h('details',{style:{borderTop:border,paddingBlock:14}},h('summary',{style:{cursor:'pointer',fontWeight:550}},'Advanced'),
+        h('p',{style:note},'Turn off a device to exclude it from automatic setup and linked tasks.'),
+        ...sources.filter(s=>s.installId).map(s=>h('div',{key:s.connectionId,style:flatRow},icon('device-desktop'),
+          title(setupLabel(sources,s),s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
+          h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+setupLabel(sources,s),
+            onCheckedChange:v=>void change(()=>runtime.exclude(s.installId,!v))}))),
+        ...sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).map(s=>
+          h('div',{key:'future-'+s.connectionId,style:flatRow},icon('git-merge'),
+            title('Auto-setup on '+setupLabel(sources,s),'Enabled for new profiles · release '+runtime.autoProfiles(s.installId).sha.slice(0,10)),
+            ghost('Turn off',()=>void change(()=>runtime.revokeAutoProfiles(s.installId)),{'aria-label':'Turn off auto-setup on '+setupLabel(sources,s)}))),
         h('div',{style:flatRow},title('Device names','Let agents in focused chats discover the enabled names shown here. Turn off and on to approve renamed devices.'),
           h(Switch,{'aria-label':'Share device names',checked:settings.read().deviceNames===true,
             onCheckedChange:v=>void change(()=>runtime.shareLabels(v))})),

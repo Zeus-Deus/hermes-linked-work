@@ -218,6 +218,13 @@ try {
  assert(button().disabled)
  assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
  screen.rerender(h(QueryClientProvider,{client},contributions.get('settings').render()))
+ const master=screen.queryByRole('switch',{name:'Automatically enable everywhere'})
+ assert(master && !master.checked,'One opt-in switch should be visible without expanding settings')
+ const disclosure=screen.getByText('Profiles and devices')
+ assert.equal(disclosure.closest('details').open,false)
+ fireEvent.click(disclosure)
+ assert.equal(disclosure.closest('details').open,true)
+ fireEvent.click(screen.getByText('Advanced'))
  emptyWorkers=false;fleet.sources[1].installId='third'
  await act(async()=>{tick()})
  await waitFor(()=>assert(screen.container.textContent.includes('Studio · tester') && !screen.container.textContent.includes('Needs a package source')))

@@ -118,6 +118,128 @@ test('a project review can install just its selected receiver, not every eligibl
   f.disposers.forEach(d=>d())
 })
 
+function allDevices(){
+  const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
+  const add=(id,profile='default',reachable=true)=>{
+    if(!f.fleet.sources.some(s=>s.installId===id))f.fleet.sources.push({connectionId:id,installId:id,label:id,reachable})
+    f.fleet.agents.push({connectionId:id,connectionKind:'remote',connectionLabel:id,profile})
+  }
+  return {...f,client,add,installs:()=>f.calls.filter(c=>c.args.action==='install').map(c=>c.key)}
+}
+
+test('everywhere: one confirmation covers current, later, reconnecting and new gateways across restarts',async()=>{
+  const f=allDevices(),c=f.client
+  f.add('west');f.add('offline','tester',false);await c.scan()
+  assert.equal(typeof c.reviewEverywhere,'function')
+  const preview=await c.reviewEverywhere()
+  assert.equal(preview.review.sha,f.rev);assert.equal(preview.review.fields.identifier,f.src)
+  assert.deepEqual(f.installs(),[]);assert(!c.everywhere())
+  await c.enableEverywhere(preview)
+  assert.deepEqual(f.installs(),['west-default']);assert.equal(c.everywhere().sha,f.rev)
+  assert.equal(c.rows()[1].state,'ready','Installation verifies immediately without a second scan')
+  f.add('west','sound');f.fleet.sources.at(-1).reachable=true;f.add('new')
+  f.disposers.forEach(d=>d())
+  const again=createRuntime(f.host,f.context,()=>{})
+  await again.scan();await again.scan()
+  assert.deepEqual(f.installs().sort(),['new-default','offline-tester','west-default','west-sound'])
+  assert(!f.calls.some(c=>c.args.change || c.method==='prompt.submit'));assert.deepEqual(again.shared(),[])
+  again.disableEverywhere();f.add('later');await again.scan();assert.equal(f.installs().length,4)
+})
+
+for(const explicit of [true,false])test('everywhere: no unconditional toggles on inactive code, manual source '+explicit,async()=>{
+  const f=allDevices(),c=f.client,call=f.host.requestProfile,toggles=[]
+  if(explicit)c.settings.setSource(f.src)
+  for(const name of ['inactive','disabled','unknown','other','untracked']){
+    f.add(name)
+    f.plugins.set(name+'-default',{...f.installed,status:name==='disabled'?'disabled':'not enabled'})
+  }
+  f.plugins.get('unknown-default').installed_sha='c'.repeat(40)
+  f.plugins.get('other-default').installed_source='https://example.org/other.git'
+  delete f.plugins.get('untracked-default').installed_sha
+  f.host.requestProfile=async(r,m,p)=>{
+    if(p.action!=='toggle')return call(r,m,p)
+    toggles.push(r.connectionId);f.plugins.get(r.connectionId+'-default').status='enabled'
+    return {ok:true}
+  }
+  await c.scan();await c.enableEverywhere(await c.reviewEverywhere())
+  assert.deepEqual(toggles,[]);assert.deepEqual(f.installs(),[])
+  assert.equal(c.rows().find(r=>r.install==='inactive').state,'enable')
+})
+
+for(const reason of ['skipped','excluded','capabilities','source','revision','revoked','pause','removed','timeout'])
+  test('everywhere: respects '+reason,async t=>{
+    const f=allDevices(),c=f.client,call=f.host.requestProfile
+    await c.scan();const preview=await c.reviewEverywhere()
+    assert.deepEqual(f.installs(),[])
+    if(reason==='skipped'){
+      f.add('west');await c.scan();c.select(1,false)
+    }
+    await c.enableEverywhere(preview)
+    if(reason==='excluded')await c.exclude('west',true)
+    if(reason==='pause')await c.setEnabled(false)
+    if(reason==='source')c.settings.setSource('https://elsewhere.example/test.git')
+    if(reason!=='skipped')f.add('west')
+    let checks=0,attempts=0
+    f.host.requestProfile=async(r,m,p)=>{
+      if(p.action==='install'){attempts++;if(reason==='timeout')throw Error('timeout')}
+      const result=await call(r,m,p)
+      if(p.action==='inspect' && r.connectionId==='west'){
+        checks++
+        if(reason==='capabilities')result.capabilities={hash:'changed',declared:['new']}
+        if(reason==='revision')result.sha='b'.repeat(40)
+        if(reason==='revoked' && checks===2)c.disableEverywhere()
+      }
+      return result
+    }
+    await c.scan()
+    if(reason==='removed')f.plugins.delete('west-default')
+    const later=Date.now()+600000;t.mock.method(Date,'now',()=>later)
+    await createRuntime(f.host,f.context,()=>{}).scan();await c.scan()
+    assert.equal(attempts,['removed','timeout'].includes(reason)?1:0)
+    if(reason==='revoked')assert.equal(c.everywhere(),undefined)
+  })
+
+test('everywhere: a second window turning off invalidates an outstanding confirmation',async()=>{
+  const f=allDevices(),c=f.client;await c.scan()
+  const preview=await c.reviewEverywhere()
+  createRuntime(f.host,f.context,()=>{}).disableEverywhere()
+  await assert.rejects(c.enableEverywhere(preview),/changed/)
+  assert(!c.everywhere())
+})
+
+test('everywhere: a second window preserves other profile skips',async()=>{
+  const f=allDevices(),c=f.client,other=createRuntime(f.host,f.context,()=>{})
+  f.add('west');f.add('east');await c.scan();await other.scan()
+  c.select(1,false);other.select(2,false)
+  await other.enableEverywhere(await other.reviewEverywhere())
+  assert.deepEqual(f.installs(),[])
+})
+
+test('everywhere: an uncertain write stays manual even after renewal and restart',async t=>{
+  const f=allDevices(),c=f.client,call=f.host.requestProfile
+  let attempts=0
+  f.host.requestProfile=async(r,m,p)=>{
+    if(p.action==='install'){attempts++;throw Error('timeout')}
+    return call(r,m,p)
+  }
+  f.add('west');await c.scan();await c.enableEverywhere(await c.reviewEverywhere())
+  const later=Date.now()+600000;t.mock.method(Date,'now',()=>later)
+  await c.scan();c.disableEverywhere()
+  const other=createRuntime(f.host,f.context,()=>{});await other.scan()
+  await other.enableEverywhere(await other.reviewEverywhere())
+  assert.equal(attempts,1)
+})
+
+test('everywhere: an inactive profile disabled after the review never receives a toggle',async()=>{
+  const f=allDevices(),c=f.client
+  f.add('west');f.plugins.set('west-default',{...f.installed,status:'not enabled'})
+  await c.scan();const preview=await c.reviewEverywhere()
+  f.plugins.get('west-default').status='disabled'
+  await c.enableEverywhere(preview)
+  assert.equal(c.rows()[1].state,'disabled')
+  assert(!f.calls.some(c=>c.args.action==='toggle'))
+})
+
 async function trustedLab(){
   const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
   f.fleet.sources.push({connectionId:'away',installId:'other',label:'Laptop',reachable:true})

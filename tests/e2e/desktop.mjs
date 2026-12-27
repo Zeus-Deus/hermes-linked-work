@@ -198,6 +198,10 @@ async function command(name){
   await page.keyboard.press('Enter')
   if(name==='Manage linked devices')await page.getByLabel('Enable Linked Work',{exact:true}).waitFor({timeout:30000})
 }
+async function showProfiles(){
+  const summary=page.getByText('Profiles and devices',{exact:true})
+  if(!await summary.evaluate(s=>s.closest('details').open))await summary.click()
+}
 async function settings(){
   if(combined){
     // Hermes ships a combined package's Desktop half switched off until the
@@ -259,7 +263,7 @@ function verifyRevision(home,revision){
 }
 
 async function offlineFlow(first,studio){
-  await settings()
+  await settings();await showProfiles()
   const region=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
   const enable=button('Enable on 2 profiles',region)
   await enable.waitFor({timeout:95000})
@@ -360,28 +364,45 @@ async function rosterCheck(){
 }
 async function setup(box,studio,revision){
   const enable=scenario==='https'?'Enable on 2 profiles':'Enable on 3 profiles'
-  await settings();await button(enable).waitFor({timeout:95000})
-  if(scenario==='https'){
-    const future=page.getByLabel('Auto-setup on Studio',{exact:true})
-    await future.waitFor();assert.equal(await future.getAttribute('aria-checked'),'false')
-    await future.click();assert.equal(await future.getAttribute('aria-checked'),'true')
-  }
-  await snap('setup')
-  await button(enable).click()
+  await settings();await page.emulateMedia({colorScheme:'dark'})
   const region=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
+  const master=()=>page.getByRole('switch',{name:'Automatically enable everywhere'})
+  if(scenario==='https'){
+    await page.getByText('2 devices · 3 profiles · 1 ready',{exact:true}).waitFor({timeout:95000})
+    assert.equal(await master().getAttribute('aria-checked'),'false');assert(!await region.isVisible())
+    if(process.env.TEST_EXPLICIT_SOURCE==='1'){
+      const advanced=page.getByText('Advanced',{exact:true}).last()
+      await advanced.click();await page.getByLabel('Package repository',{exact:true}).fill(sourceUrl)
+      await button('Check source').click();await advanced.click()
+      await page.getByText('2 devices · 3 profiles · 1 ready',{exact:true}).waitFor({timeout:95000})
+    }
+    await snap('settings-off');await master().click()
+    const confirm=button('Enable everywhere')
+    await confirm.waitFor({timeout:90000});await button('Cancel').click()
+    assert.equal(await master().getAttribute('aria-checked'),'false')
+    assert(!fs.existsSync(studio.box.hermesHome+'/plugins/hermes-linked-work/plugin.yaml'))
+    await master().click();await confirm.waitFor({timeout:90000})
+    await page.getByRole('region',{name:'Confirm automatic setup'}).getByText(revision,{exact:true}).waitFor()
+    await snap('confirm');await confirm.click()
+    await page.getByText('2 devices · 3 profiles · All ready',{exact:true}).waitFor({timeout:200000})
+    assert.equal(await master().getAttribute('aria-checked'),'true');await snap('settings-on')
+    await showProfiles()
+  }else{
+    await showProfiles();await button(enable).waitFor({timeout:95000});await snap('setup');await button(enable).click()
+  }
   await region.getByText(/Ready/).nth(2).waitFor({timeout:190000})
   for (const home of [box.hermesHome,studio.box.hermesHome,studio.box.hermesHome+'/profiles/tester'])verifyRevision(home,revision)
   await snap('ready')
   // Add a profile after setup without changing any existing profile.
   prepareProfile(studio.box,'/profiles/sound')
-  await button('Check again',region).click()
+  if(scenario!=='https')await button('Check again',region).click()
   const installed=studio.box.hermesHome+'/profiles/sound/plugins/hermes-linked-work/plugin.yaml'
   if(scenario!=='https'){
     await button('Enable on 1 profile',region).waitFor({timeout:95000})
     await region.getByLabel('Select Studio · sound',{exact:true}).waitFor()
     assert(!fs.existsSync(installed));await snap('new-profile')
     await button('Enable on 1 profile',region).click()
-  }else await button('Turn off auto-setup on Studio').waitFor()
+  }
   await region.getByText(/Ready/).nth(3).waitFor({timeout:130000});assert(fs.existsSync(installed))
   const share=page.getByLabel('Share device names',{exact:true})
   if(!await share.isVisible())await page.getByText('Advanced',{exact:true}).last().click()
@@ -398,26 +419,22 @@ async function setup(box,studio,revision){
   if(scenario==='https'){
     await rosterCheck()
     // Reopen the same Desktop home after a separate installation has been
-    // added to Connections. It must not inherit the previous setup consent.
+    // added to Connections. It inherits the explicit everywhere decision.
     await close()
     const consoleBox=await remote('Console')
     await start(box,[{id:'local',kind:'local',label:'Laptop'},studio.connect('home'),consoleBox.connect('home')])
     await page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Console',{exact:true}).first().waitFor({timeout:60000})
     await command('Manage linked devices')
-    const list=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
-    const pending=list.getByLabel('Select Console · default',{exact:true})
-    await pending.waitFor({timeout:95000})
-    assert.equal(await pending.getAttribute('aria-checked'),'true')
-    await button('Enable on 1 profile',list).waitFor()
-    const manifest=path.join(consoleBox.box.hermesHome,'plugins/hermes-linked-work/plugin.yaml')
-    assert(!fs.existsSync(manifest));await snap('new-gateway')
-    await button('Turn off auto-setup on Studio').click()
-    await button('Turn off auto-setup on Studio').waitFor({state:'hidden'})
-    await button('Enable on 1 profile',list).click()
-    await list.getByText(/Ready/).nth(4).waitFor({timeout:150000})
-    verifyRevision(consoleBox.box.hermesHome,revision)
+    await page.emulateMedia({colorScheme:'dark'})
+    await page.getByText('3 devices · 5 profiles · All ready',{exact:true}).waitFor({timeout:200000})
+    await snap('new-gateway');verifyRevision(consoleBox.box.hermesHome,revision)
+    assert.equal(await master().getAttribute('aria-checked'),'true');await master().click()
+    assert.equal(await master().getAttribute('aria-checked'),'false')
+    prepareProfile(consoleBox.box,'/profiles/extra');await showProfiles()
+    await page.getByLabel('Select Console · extra',{exact:true}).waitFor({timeout:120000})
+    assert(!fs.existsSync(consoleBox.box.hermesHome+'/profiles/extra/plugins/hermes-linked-work/plugin.yaml'))
     assert.equal(sequence().length,6)
-    console.log('Verified later gateway on restart: one newly eligible profile, no install until approved.')
+    console.log('Verified later gateway after restart, then turned off automatic setup before adding another profile.')
   }
   console.log('PASS batch setup, late profile, no implicit install, settings, workspace root and reset')
 }
@@ -467,6 +484,7 @@ async function checkFooter(tone){
   await button('Open settings',popup).click()
   await page.getByLabel('Enable Linked Work',{exact:true}).waitFor()
   await page.getByText('Could not refresh the connected profiles.',{exact:false}).waitFor({state:'hidden',timeout:65000})
+  await showProfiles()
   const profiles=page.getByRole('region',{name:'Linked Work setup'})
   await profiles.getByText('Laptop · default',{exact:true}).waitFor()
   for(const name of ['Studio · default','Studio · tester']){
@@ -715,7 +733,7 @@ async function configureSource(){
   await page.getByLabel('Enable Linked Work',{exact:true}).waitFor()
   await page.getByText('Advanced',{exact:true}).last().click()
   await page.getByLabel('Package repository',{exact:true}).fill(sourceUrl)
-  await button('Check source').click();await button('Enable on 3 profiles').waitFor({timeout:95000})
+  await button('Check source').click();await showProfiles();await button('Enable on 3 profiles').waitFor({timeout:95000})
   await page.getByRole('button',{name:'Chats',exact:true}).first().click()
   await page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Launch build',{exact:true}).first().click()
   await h.composer(page).waitFor()

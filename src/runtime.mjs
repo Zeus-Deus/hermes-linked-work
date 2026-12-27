@@ -1,4 +1,4 @@
-import { targetsOf, address, locate, sameRoute, packageName, capability, readyRow, distribution, publicRepository, publicRevision, reviewedSource, settingsStore, setupInventory, inspectInventory, applySetup, boundedMap, pluginRequest } from './setup.mjs'
+import { targetsOf, address, locate, sameRoute, packageName, capability, readyRow, distribution, publicRepository, publicRevision, reviewedSource, settingsStore, checkPackage, setupInventory, inspectInventory, applySetup, boundedMap, pluginRequest } from './setup.mjs'
 import { verify } from './dispatch.mjs'
 import { owns, fingerprint } from './links.mjs'
 import { collectJobs, advanceRelay } from './handoff.mjs'
@@ -78,7 +78,9 @@ export function createRuntime(host,context,changed,files) {
     return changes
   }
   const skipKey='setup-skipped-v1',writeKey='setup-pending-v1'
-  const skipped=new Set(storage.get(skipKey,[]) || [])
+  // Per-address overrides avoid clobbering another window's simultaneous skips.
+  const skipSlot=key=>'skip-profile-v2-'+key
+  const omitted=key=>storage.get(skipSlot(key),null) ?? (storage.get(skipKey,[]) || []).includes(key)
   const pending=()=>storage.get(writeKey,{}) || {}
   const rememberWrites=value=>{
     if(storage.set(writeKey,value)===false)throw Error('Could not save setup progress.')
@@ -172,9 +174,77 @@ export function createRuntime(host,context,changed,files) {
     }}
   const launches=launchWindow(state)
   state.claimLaunch=launches.claim
+  // A single, explicit decision supersedes old per-device grants, even for
+  // offline devices. Turning it off must not resurrect those older grants.
+  const scopeKey='everywhere-v1'
+  const scopeDecision=()=>storage.get(scopeKey,null)
+  const everywhere=()=>{
+    const grant=scopeDecision()
+    return grant?.id && grant.digest && grant.sha ? grant : undefined
+  }
+  state.everywhere=everywhere
+  const saveScope=value=>{
+    if(storage.set(scopeKey,value)===false)throw Error('Could not save automatic setup.')
+    launches.clear();starting.clear();changed()
+  }
+  state.disableEverywhere=()=>saveScope({id:crypto.randomUUID()})
+  const settled=()=>alive && !failed && !lagging.size && settings.enabled() && !state.busy() &&
+    inspectedSource===sourceKey() && inspectedPolicy===policyKey()
+  let offer
+  state.reviewEverywhere=async()=>{
+    if(!settled())throw Error('Check the connected profiles first.')
+    const generation=scopeDecision()?.id,sourceChoice=sourceKey(),policy=policyKey()
+    const source=settings.source() || await distributionFor(host,snapshot)
+    // Inspect from a local profile, including when every worker is ready.
+    // A remote worker cannot choose the revision or capability disclosure.
+    const local=targetsOf(snapshot).find(t=>t.route.mode==='local' && settings.allows(t.install,t.route.targetProfile))
+    if(!source || !local)throw Error('Connect a local profile and check the package source in Advanced.')
+    await verify(host,local)
+    if(!settled() || sourceChoice!==sourceKey() || policy!==policyKey())throw Error('Settings changed. Review again.')
+    const review=await checkPackage(host,local,source)
+    if(!review || review.notice)throw Error('Cannot verify this release. Check the source in Advanced.')
+    const digest=await fingerprint(review)
+    const preview={review}
+    offer={preview,generation,sourceChoice,policy,digest,sha:review.sha}
+    return preview
+  }
+  state.enableEverywhere=async preview=>{
+    const current=offer
+    if(!current || current.preview!==preview || !settled() || current.generation!==scopeDecision()?.id ||
+      current.sourceChoice!==sourceKey() || current.policy!==policyKey())throw Error('Settings changed. Review again.')
+    offer=null
+    saveScope({id:crypto.randomUUID(),sha:current.sha,digest:current.digest})
+    await scan()
+  }
+  // Mark an address before a write, not when it first appears. Offline or
+  // starting profiles can join later; failures and removals need manual review.
+  const handledKey=key=>'everywhere-handled-v1-'+key
+  const handled=(key,grant)=>{
+    const prior=storage.get(handledKey(key),null)
+    return prior==='manual' || prior===grant.id
+  }
+  function markHandled(key,grant){
+    if(storage.set(handledKey(key),grant.id)===false)throw Error('Could not record automatic setup.')
+  }
+  const markManual=key=>{
+    if(storage.set(handledKey(key),'manual')===false)throw Error('Could not record setup progress.')
+  }
+  async function setupEverywhere(grant){
+    if(!settled())return
+    const expected=revision,inventory=rows,eligible=[]
+    for(const row of inventory){
+      if(!row.route || !row.selected || row.state!=='install' || !row.review || row.review.notice)continue
+      const key=address(row)
+      if(handled(key,grant) || omitted(key) || pending()[key])continue
+      if(row.review.sha===grant.sha && await fingerprint(row.review)===grant.digest)eligible.push(row)
+      if(!settled() || inventory!==rows || grant.id!==everywhere()?.id)return
+    }
+    if(eligible.length)await apply(expected,eligible,[],grant)
+  }
   const futureKey=install=>'future-profiles-v1-'+install
   const decision=install=>storage.get(futureKey(install),null)
   const autoProfiles=install=>{
+    if(scopeDecision())return
     const grant=decision(install)
     return grant?.id && !grant.revoked?grant:undefined
   }
@@ -205,6 +275,8 @@ export function createRuntime(host,context,changed,files) {
     if(known.size!==before)saveFuture(install,{...grant,known:[...known]})
   }
   async function setupNewProfiles(fresh){
+    const grant=everywhere()
+    if(grant)return setupEverywhere(grant)
     const waiting=new Map(starting)
     starting.clear()
     if(!alive || failed || !settings.enabled() || lagging.size || applying || scanning)return
@@ -214,7 +286,7 @@ export function createRuntime(host,context,changed,files) {
       const key=address(row),prior=waiting.get(key)
       const grant=fresh.get(key) || (prior && prior.until>Date.now() && sameRoute(prior.row,row) &&
         prior.source===sourceKey() && prior.policy===policyKey() && prior.grant)
-      if(!grant || writes[key] || grant.id!==autoProfiles(row.install)?.id || skipped.has(key))continue
+      if(!grant || writes[key] || grant.id!==autoProfiles(row.install)?.id || omitted(key))continue
       if(row.state==='unavailable'){
         starting.set(key,prior || {row,grant,source:sourceKey(),policy:policyKey(),until:Date.now()+90000})
         continue
@@ -231,8 +303,7 @@ export function createRuntime(host,context,changed,files) {
     if(state.busy() || !alive)return
     if(rows[index]?.route){
       const target=address(rows[index])
-      if(selected)skipped.delete(target);else skipped.add(target)
-      if(storage.set(skipKey,[...skipped])===false){failed=true;changed();return}
+      if(storage.set(skipSlot(target),!selected)===false){failed=true;changed();return}
     }
     update(rows.map((r,i)=>i===index && ['install','enable','disabled','update'].includes(r.state)
       ?{...r,selected:!!selected,explicit:r.state==='disabled' && !!selected}:r))
@@ -328,7 +399,9 @@ export function createRuntime(host,context,changed,files) {
         const previous=pending(),writes={...previous}
         for(const row of probed)if(row.route){
           const key=address(row)
-          const prior=writes[key]
+          const prior=writes[key],grant=everywhere()
+          if(prior)markManual(key)
+          else if(grant && !handled(key,grant) && (readyRow(row) || row.state==='disabled'))markHandled(key,grant)
           if(prior && readyRow(row)){
             if(prior.sha && prior.sha!==row.revision)Object.assign(row,{state:'changed',selected:false})
             delete writes[key]
@@ -350,7 +423,7 @@ export function createRuntime(host,context,changed,files) {
         if(JSON.stringify(writes)!==JSON.stringify(previous))rememberWrites(writes)
         const publish=inventory=>{
           snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false
-          update(inventory.map(r=>r.selected && skipped.has(address(r))?{...r,selected:false,explicit:false}:r))
+          update(inventory.map(r=>r.selected && omitted(address(r))?{...r,selected:false,explicit:false}:r))
         }
         let reviewed=probed
         if(probed.some(r=>r.state==='source')){
@@ -387,8 +460,13 @@ export function createRuntime(host,context,changed,files) {
     if(!captured.length)return
     const optIns=scope?[]:future.filter(row=>captured.includes(row)).map(row=>[row,decision(row.install)?.id])
     if(!grants)launches.clear()
-    const permitted=(install,profile)=>!grants || (!lagging.size && !!autoProfiles(install)?.id &&
-      grants.get(JSON.stringify([install,profile]))===autoProfiles(install).id)
+    const permitted=(install,profile)=>{
+      if(!grants)return true
+      const key=JSON.stringify([install,profile])
+      if(lagging.size || omitted(key))return false
+      if(grants.id)return everywhere()?.id===grants.id
+      return !!autoProfiles(install)?.id && grants.get(key)===autoProfiles(install).id
+    }
     const publish=result=>{
       const replacements=new Map(captured.map((row,i)=>[row,result[i]]))
       update(inventory.map(row=>replacements.get(row) || row))
@@ -402,7 +480,11 @@ export function createRuntime(host,context,changed,files) {
         if(!grants)rememberProfiles(row.install)
         // Preflight awaited the gateway. Recheck shared progress at dispatch.
         const writes=pending()
-        if(writes[key])return false
+        // Restrict writes here, not in allows(): the post-install inventory
+        // must still verify activation. A crash or timeout stays manual even
+        // if the user later renews the fleet-wide grant.
+        if(writes[key] || (grants?.id && handled(key,grants)))return false
+        markManual(key)
         const marker={id:crypto.randomUUID(),action,time:Date.now(),
           sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}
         rememberWrites({...writes,[key]:marker})

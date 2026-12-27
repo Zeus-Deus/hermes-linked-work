@@ -15,7 +15,7 @@ assert root.name.startswith('lw-desktop-') and home.is_relative_to(root)
 assert home.is_relative_to(Path.home()) and Path.home().is_relative_to(root)
 
 if sys.argv[1]=='tracked':
-    from hermes_cli.plugins_cmd_catalog import installed_source_fields
+    from hermes_cli import plugins_cmd_catalog
     from hermes_cli.plugins_cmd_inspect import inspect_plugin_source
     from hermes_cli.plugins_cmd_install import dashboard_install_plugin
     url, revision = json.loads(sys.argv[2])
@@ -26,8 +26,15 @@ if sys.argv[1]=='tracked':
     consent = {'sha': revision, 'hash': disclosure['hash']} if disclosure else None
     result = dashboard_install_plugin(url, force=False, enable=True, inspected_sha=revision, capability_consent=consent)
     assert result.get('ok') and result.get('enabled'), list(result)
-    origin = installed_source_fields(home/'plugins'/'hermes-linked-work')
-    assert origin.get('installed_source') == url and origin['installed_sha'] == revision
+    directory = home/'plugins'/'hermes-linked-work'
+    if hasattr(plugins_cmd_catalog, 'installed_source_fields'):
+        origin = plugins_cmd_catalog.installed_source_fields(directory)
+        assert origin.get('installed_source') == url and origin['installed_sha'] == revision
+    else:
+        # Older Hermes only exposes the Git receipt locally. The UI must
+        # not infer a private loopback URL from the public revision fallback.
+        record = plugins_cmd_catalog._install_record(directory)
+        assert record['source'] == url and record['revision'] == revision
 elif sys.argv[1]=='models':
     cfg=home/'config.yaml'
     data=yaml.safe_load(cfg.read_text())

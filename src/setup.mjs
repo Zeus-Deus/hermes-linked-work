@@ -2,7 +2,7 @@ import { routeOf, clean } from './core.mjs'
 import { verify } from './dispatch.mjs'
 
 export const packageName = 'hermes-linked-work'
-export const packageVersion = '0.9.0'
+export const packageVersion = '0.10.0'
 export const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -113,7 +113,7 @@ export function publicRevision(caps) {
 const managePlugin = (host,t,action,data={})=>host.requestProfile(t.route,'plugins.manage',
   {action,...data,profile:t.route.targetProfile},120000)
 
-async function checkPackage(host,target,source) {
+export async function checkPackage(host,target,source) {
   const fields=source.catalog_name ? {catalog_name:source.catalog_name} : {identifier:source.identifier}
   if (source.catalog_name && source.catalog_name!==packageName) throw Error('Wrong catalog entry')
   if (!source.catalog_name) reviewedSource(source.identifier,source.revision,true)
@@ -154,6 +154,8 @@ async function scanProfile(host,settings,target,source) {
         updateTarget:plugin.update_target || plugin.catalog_sha || null}
       if (plugin.key!==packageName || plugin.name!==packageName) return {...item,state:'ambiguous'}
       if (plugin.status==='disabled') return {...item,state:'disabled'}
+      // The gateway's toggle has no expected-status or revision guard. Keep
+      // already present, inactive code on the explicit manual review path.
       if (plugin.status==='not enabled') return {...item,state:'enable',selected:true}
       if (plugin.status!=='enabled') return {...item,state:'review'}
       let caps
