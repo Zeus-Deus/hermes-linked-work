@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 
 // The runtime accepts a single ESM file. Internal modules use named function and const exports.
 const file = (name) => new URL(name, import.meta.url)
-const bundled = ['core', 'links', 'dispatch', 'auto', 'relay', 'settings', 'setup', 'models', 'handoff', 'runtime', 'transfer', 'desktop', 'panel', 'chat', 'project-ui']
+const bundled = ['core', 'links', 'dispatch', 'auto', 'relay', 'settings', 'setup', 'models', 'handoff', 'launch', 'runtime', 'transfer', 'desktop', 'panel', 'chat', 'project-ui']
   .map((name) =>
     readFileSync(file(`src/${name}.mjs`), 'utf8')
       .replace(/^import .* from '\.\/.*'\n/gm, '')

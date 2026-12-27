@@ -54,6 +54,20 @@ class ServiceTest(unittest.TestCase):
             read.side_effect=OSError('unavailable')
             self.assertEqual(caps({'installation':True}),caps({}))
 
+    def test_composer_reference_only_correlates_a_stored_proposal(self):
+        tool=self.tools['linked_worker']['handler']
+        ref='b'*32
+        tasks=[dict(machine='Studio',profile='default',task='Report uptime.')]
+        result=json.loads(tool(dict(action='propose',tasks=tasks,request_ref=ref)))
+        self.assertNotIn(ref,result['card'])
+        read=self.rpc['proposal']
+        self.assertEqual(read({'batch':result['batch']},session_id='local-origin'),
+                         {'items':tasks,'request_ref':ref})
+        self.assertNotIn('request_ref',read({'batch':result['batch']},session_id='local-other'))
+        plain=json.loads(tool(dict(action='propose',tasks=tasks)))
+        self.assertNotIn('request_ref',read({'batch':plain['batch']},session_id='local-origin'))
+        self.assertFalse(self.rpc['index']({})['jobs'])
+
     def test_registration_tools_proposals_exclusions_and_index(self):
         self.assertIn('linked-work',self.skills)
         self.assertTrue(self.skills['linked-work'].is_file())

@@ -120,7 +120,7 @@ async function validateRoute(ctx,targets,choice,policy) {
   return !!receiver
 }
 
-export async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
+export async function startReviewed(ctx,{parent,batch,items,choices,focused,authorize}) {
   const {host}=ctx
   const targets=targetsOf(await host.agents())
   const current=locate(targets,parent.install,parent.route.targetProfile)
@@ -141,6 +141,7 @@ export async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
     return spec
   })
   const recheck=()=>insist(focused() && canRoute(ctx,parent) && choices.every(c=>canRoute(ctx,c.target)))
+  if(authorize)insist(await authorize())
   recheck()
   const request={batch,parent_install:parent.install,digest,jobs}
   const {jobs:rows}=await pluginRequest(host,parent,'begin',request)
@@ -160,6 +161,7 @@ export async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
   recheck()
   const devices=choices.map(({target})=>({label:target.label,install:target.install,profiles:[target.route.targetProfile]}))
   await pluginRequest(host,parent,'roster',{devices})
+  if(authorize)insist(await authorize())
   recheck()
   // Activation is repeatable for the identical reservation. A dropped response is
   // reconciled by reading this batch; it never falls through to a manual launch.

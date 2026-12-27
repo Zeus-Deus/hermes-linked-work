@@ -2,7 +2,7 @@ import { routeOf, clean } from './core.mjs'
 import { verify } from './dispatch.mjs'
 
 export const packageName = 'hermes-linked-work'
-export const packageVersion = '0.8.0'
+export const packageVersion = '0.9.0'
 export const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -220,9 +220,9 @@ export async function inspectInventory(host,inventory,source,allows) {
     try { await verify(host,row) } catch { return {...row,state:'unavailable'} }
     return inspectProfile(host,row,source,allows)
   })
-  // Never authorize inconsistent versions as a single installation.
-  const hashes=new Set(rows.filter(r=>r.review).map(r=>r.review.sha))
-  if (hashes.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
+  // A shared review must agree on the entire disclosure, not just the commit.
+  const reviews=new Set(rows.filter(r=>r.review).map(r=>JSON.stringify(r.review)))
+  if (reviews.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
   return rows
 }
 
@@ -259,7 +259,7 @@ async function applyProfile(host,settings,entry) {
     if (!settings.allows(install,route.targetProfile)) return state('excluded')
     let result,refusal
     // Persist only the operation's identity, never code, URLs, credentials or grants.
-    settings.writing?.(entry,action)
+    if (settings.writing?.(entry,action)===false) return state('unconfirmed')
     try { result=await managePlugin(host,entry,action,fields) } catch (e) {
       if([401,403,4003].includes(e?.code))refusal='permission'
       else if(e?.code===4000 && e.message?.startsWith('invalid params for plugins.manage: inspected_sha: '))refusal='legacy'
@@ -285,7 +285,7 @@ export async function applySetup(host,settings,rows,progress) {
   return out
 }
 
-// The compact prompt belongs above the composer. Don't bury the new device
+// A compact request card should not bury the selected receiver
 // below an already configured fleet. The original index owns the checkbox.
 export function setupRows(rows,compact){
   const indices=rows.map((_,i)=>i)

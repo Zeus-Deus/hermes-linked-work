@@ -76,6 +76,17 @@ function lab() {
   return {host,fleet,context,worker,parent,settings,permits,calls,records,state,launch,tick,choices,items}
 }
 
+test('automatic starts recheck the coordinator before reservation and activation',async()=>{
+  for(const revoke of [1,2]){
+    const l=lab();let checks=0
+    await assert.rejects(startReviewed(l.context,{parent:l.parent,batch:'round',items:l.items,
+      choices:l.choices,focused:()=>true,authorize:async()=>++checks!==revoke}))
+    assert.equal(checks,revoke)
+    assert.equal(l.records.length,revoke===1?0:1)
+    assert(!l.calls.some(c=>c.method.endsWith('.activate') || c.method==='prompt.submit'))
+  }
+})
+
 test('no dispatch before a review; recover bindings on a new client after loss of the submit acknowledgement',async()=>{
   const l=lab();assert.equal(l.calls.length,0)
   await l.launch();assert.equal(l.records[0].state,'sending');assert.equal(l.state.started,false)

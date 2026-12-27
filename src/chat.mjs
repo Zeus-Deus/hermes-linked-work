@@ -208,6 +208,35 @@ function InterruptedReview({runtime,parent,batch,items,rows,after}) {
       items && !resetOnly && h(Button,{size:'sm',disabled:busy || !ready,onClick:()=>void act(false)},'Resume launch')))
 }
 
+// Only a stored proposal can match a fresh composer request. Never promote
+// an open review (including edited choices) on a later profile refresh.
+function PendingBatch({requestRef,...props}) {
+  const {runtime,parent,batch,items,after,suspended}=props
+  const [checking,setChecking]=useState(!!requestRef && !suspended)
+  const tried=useRef(false)
+  useEffect(()=>{
+    if(!checking || tried.current)return
+    tried.current=true
+    const permit=runtime.claimLaunch(parent,requestRef,items)
+    if(!permit || suspended){setChecking(false);return}
+    const choices=items.map(()=>({target:permit.target,pick:{}}))
+    async function launch(){
+      try {
+        await startReviewed(runtime,{parent,batch,items,choices,focused:permit.valid,authorize:permit.check})
+        void runtime.pump()
+      } catch {
+        // Reservation or activation may have succeeded. Reread this exact
+        // batch; never retry automatically or create a replacement batch.
+      } finally {
+        await after()
+        setChecking(false)
+      }
+    }
+    void launch()
+  },[checking])
+  return checking?header('Checking linked work…',plural(items.length,'thread')):h(ReviewBatch,props)
+}
+
 function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
   const revision=runtime.revision()
   const checked=useRef(revision)
@@ -219,14 +248,15 @@ function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
     enabled:ready,
     queryFn:async()=>{
       await verify(host,parent)
-      const source=items || normalizeItems((await pluginRequest(host,parent,'proposal',{batch})).items)
+      const proposal=items?null:await pluginRequest(host,parent,'proposal',{batch})
+      const source=items || normalizeItems(proposal.items)
       insist(source)
       const result=await pluginRequest(host,parent,'batch',{batch})
       const digest=await fingerprint(source)
       const jobs=result.jobs
       insist(Array.isArray(jobs) && (!jobs.length || (jobs.length===source.length && jobs.every((j,i)=>
         ownerOf(parent,j) && j.batch===batch && j.slot===i+1 && j.proposal===digest))))
-      return {jobs,source,digest,revision}
+      return {jobs,source,digest,revision,requestRef:proposal?.request_ref}
     },retry:false,refetchInterval:query=>query.state.data?.jobs?.length?5000:15000,gcTime:0,
   })
   // Inventory changes invalidate the read, not the user's draft. A brand new
@@ -255,7 +285,8 @@ function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
     // read or inline setup. Never offer an action from an unverified batch.
     const notice=warning || (setup && h(SetupList,{runtime,compact:true}))
     const suspended=!!notice || (ready && query.data.revision!==revision)
-    return h('div',null,notice,h('div',{hidden:!!notice},h(ReviewBatch,{
+    return h('div',null,notice,h('div',{hidden:!!notice},h(PendingBatch,{
+      requestRef:query.data?.requestRef,
       key:query.data?.digest || JSON.stringify(source),runtime,batch,parent,items:source,owner,
       registry,recordKey,manual:manual && !ready,suspended,after:()=>ready && query.refetch()})))
   }

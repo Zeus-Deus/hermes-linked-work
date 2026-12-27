@@ -86,6 +86,23 @@ test('one reviewed install can cover all missing profiles, not an already enable
   assert.equal(f.calls.length,2)
 })
 
+for(const field of ['declared','hash'])test(`identical revisions with conflicting capability ${field} cannot share consent`,async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.host.requestProfile=async(route,method,args)=>{
+    const result=await call(route,method,args)
+    if(args.action==='inspect'){
+      result.capabilities={declared:['read'],hash:'first'}
+      if(route.targetProfile==='tester')result.capabilities[field]=field==='hash'?'second':['write']
+    }
+    return result
+  }
+  const rows=await setupInventory(f.host,f.settings,release)
+  assert.ok(rows.every(row=>row.review?.sha===sha))
+  await applySetup(f.host,f.settings,rows,()=>{})
+  assert.equal(f.calls.length,0)
+  assert.ok(rows.every(row=>row.state==='changed' && !row.selected))
+})
+
 test('retain intentional disables, fail closed on changed SHA and identity, never replay lost writes',async()=>{
   const f=fixture();f.installed.set('alpha/tester',{name:pkg,key:pkg,status:'disabled'})
   const rows=await setupInventory(f.host,f.settings,release)

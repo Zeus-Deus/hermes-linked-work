@@ -643,7 +643,7 @@ function runRelay(ctx, registry, links, changed, runtime) {
 
 
 const packageName = 'hermes-linked-work'
-const packageVersion = '0.8.0'
+const packageVersion = '0.9.0'
 const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -861,9 +861,9 @@ async function inspectInventory(host,inventory,source,allows) {
     try { await verify(host,row) } catch { return {...row,state:'unavailable'} }
     return inspectProfile(host,row,source,allows)
   })
-  // Never authorize inconsistent versions as a single installation.
-  const hashes=new Set(rows.filter(r=>r.review).map(r=>r.review.sha))
-  if (hashes.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
+  // A shared review must agree on the entire disclosure, not just the commit.
+  const reviews=new Set(rows.filter(r=>r.review).map(r=>JSON.stringify(r.review)))
+  if (reviews.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
   return rows
 }
 
@@ -900,7 +900,7 @@ async function applyProfile(host,settings,entry) {
     if (!settings.allows(install,route.targetProfile)) return state('excluded')
     let result,refusal
     // Persist only the operation's identity, never code, URLs, credentials or grants.
-    settings.writing?.(entry,action)
+    if (settings.writing?.(entry,action)===false) return state('unconfirmed')
     try { result=await managePlugin(host,entry,action,fields) } catch (e) {
       if([401,403,4003].includes(e?.code))refusal='permission'
       else if(e?.code===4000 && e.message?.startsWith('invalid params for plugins.manage: inspected_sha: '))refusal='legacy'
@@ -926,7 +926,7 @@ async function applySetup(host,settings,rows,progress) {
   return out
 }
 
-// The compact prompt belongs above the composer. Don't bury the new device
+// A compact request card should not bury the selected receiver
 // below an already configured fleet. The original index owns the checkbox.
 function setupRows(rows,compact){
   const indices=rows.map((_,i)=>i)
@@ -1182,7 +1182,7 @@ async function validateRoute(ctx,targets,choice,policy) {
   return !!receiver
 }
 
-async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
+async function startReviewed(ctx,{parent,batch,items,choices,focused,authorize}) {
   const {host}=ctx
   const targets=targetsOf(await host.agents())
   const current=locate(targets,parent.install,parent.route.targetProfile)
@@ -1203,6 +1203,7 @@ async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
     return spec
   })
   const recheck=()=>insist(focused() && canRoute(ctx,parent) && choices.every(c=>canRoute(ctx,c.target)))
+  if(authorize)insist(await authorize())
   recheck()
   const request={batch,parent_install:parent.install,digest,jobs}
   const {jobs:rows}=await pluginRequest(host,parent,'begin',request)
@@ -1222,6 +1223,7 @@ async function startReviewed(ctx,{parent,batch,items,choices,focused}) {
   recheck()
   const devices=choices.map(({target})=>({label:target.label,install:target.install,profiles:[target.route.targetProfile]}))
   await pluginRequest(host,parent,'roster',{devices})
+  if(authorize)insist(await authorize())
   recheck()
   // Activation is repeatable for the identical reservation. A dropped response is
   // reconciled by reading this batch; it never falls through to a manual launch.
@@ -1466,6 +1468,114 @@ async function advanceRelay(ctx,parent,entry,targets) {
 }
 
 
+// Only a direct instruction in the composer can opt a turn in. A mention, a
+// question, an assistant directive or a route guessed by the model cannot.
+function launchIntent(text) {
+  const command=text.trim().replace(/^(?:please\s+)?use linked work to\s+/i,'')
+  if(command===text.trim())return null
+  // Read-only instructions often end in “Do not perform these tasks locally.”
+  const constraints=command.replace(/\bdo not (?:perform these tasks locally|modify anything or install anything|modify anything|use sudo)\b/gi,'')
+  if(/[?`]|::linked-work|\b(?:do not|don['’]t|never|avoid|without|not|cancel|stop|hold off|first|confirm\w*|approv\w*|ask me|before|wait|draft|preview|propos\w*|manual(?:ly)?|review|instead|unless|if)\b/i.test(constraints))return null
+  if(/\b(?:transfer|upload|attach\w*|share|install|installation|setup|set up|project|workspace|repository|model|provider|reasoning)\b/i.test(constraints))return null
+  // A second destination can follow the task as well as the profile. Keep
+  // ordinary task text such as “check for errors or warnings” eligible.
+  if(/\b(?:alternatively|otherwise)\b|[,.;:—]\s*or\b/i.test(constraints))return null
+  if(/\b(?:or|and|but|except)\W+\b(?:ask|have|use|using|on|to|with|[\w.@-]+['’]s)\b/i.test(constraints))return null
+  const ask=/^(?:ask|have)\s+([\w.@-]+)['’]s\s+([\w-]+)(?:\s+profile)?\s+to\s+\S/i.exec(command) ||
+    /^(?:ask|have)\s+([\w.@-]+)\s+(?:using|with|on)\s+(?:the\s+)?([\w-]+)\s+profile\s+to\s+\S/i.exec(command)
+  if(ask)return {machine:ask[1],profile:ask[2],count:1}
+  const run=/^(?:start|launch|run|send|delegate|assign)\s+(?:(a|one|two|three|four|five|six|seven|eight|nine|ten|[1-9]\d?)\s+)?(?:separate\s+)?(?:parallel\s+)?(?:threads?|tasks?|workers?|checks?)\s+(?:on|to)\s+(?:(?:my |the )?(?:other |remote )?(?:device|machine|computer),?\s+)?([\w.@-]+),?\s+(?:(?:using|with|on)\s+)?(?:the\s+)?([\w-]+)\s+profile(?=[.:,\s]|$)/i.exec(command)
+  if(!run || /^\W*(?:or|and|but|except)\b/i.test(command.slice(run[0].length)))return null
+  const number=run[1]?.toLowerCase()
+  const count=!number || number==='a'?1:Number(number) || ['one','two','three','four','five','six','seven','eight','nine','ten'].indexOf(number)+1
+  return {machine:run[2],profile:run[3],count}
+}
+
+function namedDestination(fleet,intent) {
+  const routes=options(fleet,intent)
+  if(routes.length!==1)return null
+  const all=targetsOf(fleet),matches=all.filter(t=>owns(t.route,routes[0]))
+  const target=matches[0]
+  // The picker also suggests account@host for host (and vice versa).
+  // Automatic starts require the full display label, not a suggestion.
+  if(matches.length!==1 || target.label!==intent.machine ||
+    fleet.agents.some(a=>owns(a,target.route) && a.connectionLabel && a.connectionLabel!==intent.machine))return null
+  return locate(all,target.install,intent.profile)
+}
+
+async function approvalsOff(host,parent) {
+  try {
+    const result=await host.requestProfile(parent.route,'config.get',{
+      profile:parent.route.targetProfile,key:'approvals.mode',
+    },3000)
+    return result?.value==='off'
+  } catch {return false}
+}
+
+// One transient correlation per window. Nothing in history or plugin storage
+// can recreate it. Consume before the first await, including on rejected plans.
+function launchWindow(ctx) {
+  let pending=null,generation=0
+  const {host,settings}=ctx
+  const sid=()=>host.state.focusedStoredSessionId.get()
+  const current=(origin,stored)=>ctx.active() && !ctx.failed() && !ctx.applying() &&
+    owns(origin.route,host.state.focusedSessionOwner.get()) && sid()===stored &&
+    settings.read().hints!==false && settings.allows(origin.install,origin.route.targetProfile)
+  function clear(){pending=null;generation++}
+  // A brand new draft gets its first stored ID on submit. Every subsequent
+  // change cancels even if the user later opens the original chat again.
+  const offSession=host.state?.focusedStoredSessionId?.listen?.(next=>{
+    if(pending && !pending.stored && localSession(next))pending.stored=next
+    else clear()
+  })
+  const offOwner=host.state?.focusedSessionOwner?.listen?.((next,previous)=>{
+    if(!previous || !owns(previous,next))clear()
+  })
+  async function prepare(owner,intent,roster) {
+    // Cold start: pin the live routes without waiting for package checks on
+    // unrelated devices. Both endpoints still need full validation at launch.
+    const stored=sid(),turn=generation
+    let timer,fleet
+    try {
+      fleet=await Promise.race([roster,new Promise(resolve=>{timer=setTimeout(resolve,12000)})])
+    } catch {return null} finally {clearTimeout(timer)}
+    if(!fleet || turn!==generation)return null
+    const origins=targetsOf(fleet).filter(t=>owns(t.route,owner))
+    const origin=origins[0],target=namedDestination(fleet,intent)
+    if(!target || origins.length!==1 || !current(origin,stored) || (stored && !localSession(stored)) ||
+      !settings.allows(target.install,target.route.targetProfile) || !await approvalsOff(host,origin))return null
+    if(turn!==generation || !current(origin,stored))return null
+    const ref=crypto.randomUUID().replaceAll('-','')
+    pending={ref,turn,origin,stored,target,intent,expires:Date.now()+120000}
+    return ref
+  }
+  function claim(parent,ref,items) {
+    if(!pending || pending.ref!==ref)return null
+    const {turn,origin,stored,target,intent,expires}=pending
+    pending=null
+    if(!sameRoute(origin,parent) || !localSession(parent.stored) || parent.stored!==stored ||
+      items.length!==intent.count || !items.every(item=>item.machine?.toLowerCase()===intent.machine.toLowerCase() &&
+        item.profile===intent.profile && (!item.project || item.project==='none') &&
+        !item.provider && !item.model && !item.upstream && !item.reasoning && !item.context))return null
+    const matches=fleet=>{
+      const dest=namedDestination(fleet,intent)
+      return sameRoute(dest,target) && dest.label===target.label &&
+        sameRoute(locate(targetsOf(fleet),origin.install,origin.route.targetProfile),origin)
+    }
+    const valid=()=>generation===turn && Date.now()<expires && current(parent,parent.stored) &&
+      readyRow(ctx.rows().find(r=>r.route && sameRoute(r,origin))) &&
+      settings.allows(target.install,target.route.targetProfile) && matches(ctx.fleet()) &&
+      ['ready','worker'].includes(workerReadiness(ctx.rows().find(r=>r.route && sameRoute(r,target)),false))
+    if(!valid())return null
+    return {target,valid,async check(){
+      try {return valid() && matches(await host.agents()) && await approvalsOff(host,parent) && valid()}
+      catch {return false}
+    }}
+  }
+  return {clear,prepare,claim,dispose(){clear();offSession?.();offOwner?.()}}
+}
+
+
 // A connected peer must not get to pick the code installed on another peer.
 async function distributionFor(host,fleet) {
   if(distribution)return distribution
@@ -1501,10 +1611,10 @@ const activeEntry = j=>['sending','running','stopping','collecting'].includes(j.
 const taskKey = (origin,job)=>JSON.stringify([address(origin),job.key])
 
 // A lifecycle owner independent of any chat. The atoms in Desktop only observe changes.
-// A full foreground scan never authorizes an install: apply() consumes a captured set.
+// Discovery alone never authorizes an install. Saved opt-ins pin the reviewed release and device.
 function createRuntime(host,context,changed,files) {
   let alive=true,rows=[],signature='',lastScan=0,snapshot={sources:[],agents:[]}
-  let scanning,inventoryReady,probing,applying,pumping,refreshing=false,failed=false,revision=0
+  let scanning,inventoryReady,discovering,probing,applying,pumping,refreshing=false,failed=false,revision=0
   const records=new Map(), failures=new Map(), backoff=new Map(), running=new Set()
   const inventoryTimes=new Map(),sequence=new Map()
   let tick=0
@@ -1574,12 +1684,17 @@ function createRuntime(host,context,changed,files) {
   // The documented composer note travels with this new turn only. In particular it
   // never alters prior messages, adds tools to an open session or exports the roster.
   function note(draft,owner) {
+    launches.clear()
     const text=draft?.text
     if(!alive || !owner || !settings.enabled() || settings.read().hints===false || draft.userText!==undefined ||
-      typeof text!=='string' || /^\s*[\/`]/.test(text) || /::linked-work|\b(?:don't|do not|never|avoid|without)\b/i.test(text))return draft
+      typeof text!=='string' || /^\s*[\/`]/.test(text) || /::linked-work/i.test(text))return draft
+    // The composer supplies the attachments field even when empty. History
+    // regeneration calls the same middleware with text alone: review only.
+    const intent=Object.hasOwn(draft,'attachments') && !draft.attachments?.length && launchIntent(text)
+    if(!intent && /\b(?:don't|do not|never|avoid|without)\b/i.test(text))return draft
     // Install can finish before the first inventory. Only an explicit request
     // waits, and the draft must still belong to this exact chat afterwards.
-    if(!lastScan && scanning && /\blinked work\b/i.test(text)) {
+    if(!intent && !lastScan && scanning && /\blinked work\b/i.test(text)) {
       const sid=host.state.focusedStoredSessionId.get()
       let timer
       const timeout=new Promise(resolve=>{timer=setTimeout(resolve,4000)})
@@ -1589,12 +1704,18 @@ function createRuntime(host,context,changed,files) {
       })
     }
     const origin=rows.find(r=>r.route && owns(r.route,owner))
-    if(!origin || !settings.allows(origin.install,origin.route.targetProfile) || origin.state==='disabled')return draft
+    if(!origin && !intent)return draft
+    if(origin && (!settings.allows(origin.install,origin.route.targetProfile) || origin.state==='disabled'))return draft
     const explicit=/\blinked work\b/i.test(text) || /\b(?:delegate|assign|parallelize|distribute|offload|send|run|use|have|start)\b/i.test(text) &&
       (/\b(?:devices|machines|gateways)\b/i.test(text) || rows.some(r=>r.label?.length>2 && text.toLowerCase().includes(r.label.toLowerCase())))
     if(!explicit)return draft
-    const help='[Linked Work · Desktop feature. For explicit assignments call linked_worker propose directly, without listing devices. Use the supplied device and profile even if unlisted. Omit unknown names for the Desktop picker; do not ask for a label. Show the returned directive alone. Without the tool, offer ::linked-work{id="unique-id" title1="title" task1="short safe brief"} for review. Use fresh IDs, consecutive numbers; optional machine1, profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Wait for the user to start it.]'
-    return {...draft,userText:text,text:text+'\n\n'+help}
+    const help='[Linked Work · Desktop feature. For explicit assignments call linked_worker propose directly, without listing devices. Use the supplied device and profile even if unlisted. Omit unknown names for the Desktop picker; do not ask for a label. Show the returned directive alone. Without the tool, offer ::linked-work{id="unique-id" title1="title" task1="short safe brief"} for review. Use fresh IDs, consecutive numbers; optional machine1, profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Desktop handles launch or review.]'
+    const hint=ref=>({...draft,userText:text,text:text+'\n\n'+help+(ref?
+      `\n[Include request_ref="${ref}" at the top level of this one linked_worker propose call alongside tasks. Use one batch. Never copy it into briefs or replies. Do not claim a launch or ask for confirmation.]`:'')})
+    if(!intent || !host.state?.focusedStoredSessionId)return hint()
+    const sid=host.state.focusedStoredSessionId.get()
+    return launches.prepare(owner,intent,discovering || snapshot).then(ref=>owns(owner,host.state.focusedSessionOwner.get()) &&
+      sid===host.state.focusedStoredSessionId.get()?hint(ref):null)
   }
   function parentFor(owner,sid) {
     if(!alive || !sid || !owner || !settings.enabled())return
@@ -1621,7 +1742,62 @@ function createRuntime(host,context,changed,files) {
       context.setInterval(()=>void pump(false),3500)
       void scan()
     }}
-  context.onDispose(()=>{alive=false;records.clear();failures.clear();lagging.clear()})
+  const launches=launchWindow(state)
+  state.claimLaunch=launches.claim
+  const futureKey=install=>'future-profiles-v1-'+install
+  const decision=install=>storage.get(futureKey(install),null)
+  const autoProfiles=install=>{
+    const grant=decision(install)
+    return grant?.id && !grant.revoked?grant:undefined
+  }
+  const saveFuture=(install,value)=>{
+    if(storage.set(futureKey(install),value)===false)throw Error('Could not save automatic setup.')
+    changed()
+  }
+  state.autoProfiles=autoProfiles
+  // Keep a unique generation even when off: another window can still be
+  // finishing an opt-in that started before this decision.
+  state.revokeAutoProfiles=install=>saveFuture(install,{id:crypto.randomUUID(),revoked:true})
+  const releaseKey=row=>fingerprint([row.install,row.route.connectionId,row.route.mode,row.label,row.review])
+  const knownProfiles=(install,fleet=snapshot)=>fleet.agents.filter(agent=>fleet.sources.some(source=>
+    source.connectionId===agent.connectionId && source.installId===install)).map(agent=>agent.targetProfile || agent.profile)
+  // Record observations synchronously, independently of policy and write eligibility.
+  // A new gateway route can be visible before its first successful list. Keep a
+  // brief, window-local grace period for that read only, never for a write.
+  const starting=new Map()
+  function rememberProfiles(install,fleet=snapshot,fresh){
+    const grant=install && autoProfiles(install)
+    if(!Array.isArray(grant?.known))return
+    const known=new Set(grant.known),before=known.size
+    for(const profile of knownProfiles(install,fleet)){
+      if(!profile || known.has(profile))continue
+      known.add(profile)
+      fresh?.set(JSON.stringify([install,profile]),grant)
+    }
+    if(known.size!==before)saveFuture(install,{...grant,known:[...known]})
+  }
+  async function setupNewProfiles(fresh){
+    const waiting=new Map(starting)
+    starting.clear()
+    if(!alive || failed || !settings.enabled() || lagging.size || applying || scanning)return
+    const inventory=rows,expected=revision,grants=new Map(),writes=pending()
+    for(const row of inventory){
+      if(!row.route)continue
+      const key=address(row),prior=waiting.get(key)
+      const grant=fresh.get(key) || (prior && prior.until>Date.now() && sameRoute(prior.row,row) &&
+        prior.source===sourceKey() && prior.policy===policyKey() && prior.grant)
+      if(!grant || writes[key] || grant.id!==autoProfiles(row.install)?.id || skipped.has(key))continue
+      if(row.state==='unavailable'){
+        starting.set(key,prior || {row,grant,source:sourceKey(),policy:policyKey(),until:Date.now()+90000})
+        continue
+      }
+      if(row.state!=='install' || !row.selected || !row.review)continue
+      if(row.review.sha===grant.sha && await releaseKey(row)===grant.digest)grants.set(key,grant.id)
+      if(!alive || rows!==inventory || revision!==expected || scanning || applying)return
+    }
+    if(grants.size)await apply(expected,inventory.filter(r=>r.route && grants.has(address(r))),[],grants)
+  }
+  context.onDispose(()=>{alive=false;launches.dispose();records.clear();failures.clear();lagging.clear()})
   function update(value) {if(alive && JSON.stringify(rows)!==JSON.stringify(value)){rows=value;revision++;changed()}}
   function select(index,selected) {
     if(state.busy() || !alive)return
@@ -1651,13 +1827,14 @@ function createRuntime(host,context,changed,files) {
     // reading installed sources. Never reuse that scan for a different URL.
     // The same holds for a pause or exclusion that changed while a scan was reading.
     if(scanning)return scanning.then(()=>inspectedSource!==sourceKey() || inspectedPolicy!==policyKey()?scan():undefined)
-    const requested=sourceKey(),choices=policyKey()
+    const requested=sourceKey(),choices=policyKey(),fresh=new Map()
     const current=()=>alive && sourceKey()===requested && policyKey()===choices
     let release
     inventoryReady=new Promise(resolve=>{release=resolve})
     scanning=(async()=>{
       try {
-        const latest=fleet || await host.agents()
+        discovering=fleet || host.agents()
+        const latest=await discovering
         probing=latest
         const probed=await setupInventory(host,local,null,latest)
         // Refresh backend exclusions independently of this laptop's local preferences.
@@ -1717,7 +1894,10 @@ function createRuntime(host,context,changed,files) {
         const learned=policyChecks.filter(check=>check!==undefined)
         if(learned.length && learned.every(Boolean))blocked.clear()
         for(const entry of denied)blocked.add(entry)
-        const writes={...pending()}
+        const settled=await host.agents()
+        if(fleetKey(latest)!==fleetKey(settled))throw Error('Roster changed')
+        if(!current())return
+        const previous=pending(),writes={...previous}
         for(const row of probed)if(row.route){
           const key=address(row)
           const prior=writes[key]
@@ -1732,14 +1912,14 @@ function createRuntime(host,context,changed,files) {
           }
           if(row.available===false || !settings.allows(row.install,row.route.targetProfile))Object.assign(row,{state:'excluded',selected:false})
         }
-        const settled=await host.agents()
-        if(fleetKey(latest)!==fleetKey(settled))throw Error('Roster changed')
-        if(!current())return
         const scopes=new Set(targetsOf(settled).map(address))
         for(const key of records.keys())if(!scopes.has(key))records.delete(key)
         // A profile that left is read again when it returns, not remembered as late.
         for(const key of lagging)if(!scopes.has(key))lagging.delete(key)
-        if(JSON.stringify(writes)!==JSON.stringify(pending()))rememberWrites(writes)
+        for(const {installId} of settled.sources)rememberProfiles(installId,settled,fresh)
+        // Even an expired write from an earlier client counts as an attempt.
+        for(const key of Object.keys(previous))fresh.delete(key)
+        if(JSON.stringify(writes)!==JSON.stringify(previous))rememberWrites(writes)
         const publish=inventory=>{
           snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false
           update(inventory.map(r=>r.selected && skipped.has(address(r))?{...r,selected:false,explicit:false}:r))
@@ -1762,13 +1942,14 @@ function createRuntime(host,context,changed,files) {
         // A profile that keeps refusing the write is retried each minute, not on every tick.
         retryAt=lagging.size?lastScan+60000:0
       } catch {failed=true}
-      finally {release();probing=null;scanning=null;changed()}
+      finally {release();discovering=null;probing=null;scanning=null;changed()}
     })()
     changed()
     await scanning
     if(alive && !failed)void pump()
+    try {await setupNewProfiles(fresh)} catch {failed=true;changed()}
   }
-  async function apply(expected=revision,scope) {
+  async function apply(expected=revision,scope,future=[],grants=null) {
     if(!alive || failed || expected!==revision || !settings.enabled() || scanning || inspectedSource!==sourceKey() || inspectedPolicy!==policyKey())return
     if(applying)return applying
     // An inline review is consent for its visible rows only. Match the exact
@@ -1776,20 +1957,56 @@ function createRuntime(host,context,changed,files) {
     const inventory=rows
     const captured=scope===undefined?inventory:inventory.filter(row=>scope.includes(row))
     if(!captured.length)return
+    const optIns=scope?[]:future.filter(row=>captured.includes(row)).map(row=>[row,decision(row.install)?.id])
+    if(!grants)launches.clear()
+    const permitted=(install,profile)=>!grants || (!lagging.size && !!autoProfiles(install)?.id &&
+      grants.get(JSON.stringify([install,profile]))===autoProfiles(install).id)
     const publish=result=>{
       const replacements=new Map(captured.map((row,i)=>[row,result[i]]))
       update(inventory.map(row=>replacements.get(row) || row))
     }
-    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && inspectedPolicy===policyKey() && settings.allows(install,profile),
-      writing:(row,action)=>rememberWrites({...pending(),[address(row)]:{action,time:Date.now(),
-        sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}})}
-    applying=applySetup(host,check,captured,publish).then(results=>{
+    const issued=new Map()
+    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && inspectedPolicy===policyKey() && settings.allows(install,profile) && permitted(install,profile),
+      writing:(row,action)=>{
+        // Another window may have opted in since this manual review opened.
+        const key=address(row)
+        starting.delete(key)
+        if(!grants)rememberProfiles(row.install)
+        // Preflight awaited the gateway. Recheck shared progress at dispatch.
+        const writes=pending()
+        if(writes[key])return false
+        const marker={id:crypto.randomUUID(),action,time:Date.now(),
+          sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}
+        rememberWrites({...writes,[key]:marker})
+        issued.set(row,JSON.stringify(marker))
+        return true
+      }}
+    applying=applySetup(host,check,captured,publish).then(async results=>{
       if(!alive)return
-      const writes=pending()
-      for(const row of results)if(row.route && row.state!=='unconfirmed')delete writes[address(row)]
-      rememberWrites(writes)
+      const writes={...pending()}
+      let cleared=false
+      for(const [i,row] of results.entries()){
+        const marker=issued.get(captured[i])
+        if(!marker || row.state==='unconfirmed')continue
+        const key=address(row)
+        if(JSON.stringify(writes[key])!==marker)continue
+        delete writes[key]
+        cleared=true
+      }
+      if(cleared)rememberWrites(writes)
       publish(results)
-      if(alive && settings.read().deviceNames===true){
+      for(const [row,generation] of optIns){
+        const installed=results[captured.indexOf(row)]
+        if(!row.selected || row.state!=='install' || !row.review || row.review.notice ||
+          !readyRow(installed) || installed.revision!==row.review.sha)continue
+        const digest=await releaseKey(row)
+        if(!check.allows(row.install,row.route.targetProfile))continue
+        const prior=decision(row.install)
+        if(prior?.id!==generation)continue
+        const known=new Set([...(prior?.known || []),...knownProfiles(row.install)])
+        saveFuture(row.install,{id:crypto.randomUUID(),digest,sha:row.review.sha,known:[...known]})
+      }
+      if(!grants && alive && settings.read().deviceNames===true){
         const approved=new Set(shared())
         const selected=new Set(results.filter((_,i)=>captured[i].selected))
         shareLabels(true,rows.filter(r=>readyRow(r) && (selected.has(r) || approved.has(labelKey(r)))))
@@ -1800,6 +2017,8 @@ function createRuntime(host,context,changed,files) {
     return applying
   }
   function policyChange(change) {
+    starting.clear()
+    launches.clear()
     // A grant belongs to this user action and these specific routes. Never
     // replay it on reconnect, on another client, or after a newer decision.
     const lifting=change.blocked===false || change.enabled===true
@@ -2130,6 +2349,35 @@ function destination(fleet, route) {
   return { route, install: source.installId }
 }
 
+function coordinatingChat(runtime, registry, owner, sid) {
+  const linked = runtime.parentFor(owner, sid)
+  if (linked) return linked
+  if (!owner || !localSession(sid) || !runtime.active() || runtime.failed() || !runtime.settings.enabled()) return
+
+  // Client receipts cannot follow a profile onto a different connection.
+  const targets = targetsOf(runtime.fleet())
+  function pinned(receipt) {
+    if (!receipt?.route || !localSession(receipt.stored)) return
+    const { install, route } = receipt
+    const target = locate(targets, install, route.targetProfile)
+    if (sameRoute(target, receipt) && runtime.settings.allows(install, route.targetProfile) &&
+        targets.filter(t => owns(t.route, route)).length === 1) return target
+  }
+  let match
+  for (const record of Object.values(registry.all())) {
+    if (!Array.isArray(record?.jobs)) continue
+    for (const job of record.jobs) {
+      if (job?.stored !== sid || !job.route || !owns(job.route, owner)) continue
+      if (match || !pinned(job) || job.state === 'blocked' || (!job.batch && job.state !== 'accepted')) return
+      const parent = pinned(record.parent)
+      if (!parent || (record.parent.stored === sid && sameRoute(parent, job))) return
+      if (job.relay && !connected(registry.links, record.parent, job)) return
+      match = { ...parent, stored: record.parent.stored }
+    }
+  }
+  return match
+}
+
 async function openThread(job) {
   try {
     await verify(host, job)
@@ -2419,7 +2667,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.8.0',
+  version: '0.9.0',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
@@ -2428,7 +2676,8 @@ export default {
     registry.links = membership(ctx.storage)
     registerSidebar(ctx,runtime,registry)
     registry.relay = runRelay(ctx, registry, registry.links, refresh, runtime)
-    ctx.register({id:'setup',area:COMPOSER_AREAS.top,render:()=>h(SetupNotice,{runtime})})
+    ctx.register({id:'footer',area:SDK.STATUSBAR_AREAS.right,
+      data:{id:id+':footer',toggleLabel:'Linked Work',render:()=>h(LinkedFooter,{runtime,registry})}})
     ctx.register({id:'guide',area:COMPOSER_AREAS.middleware,
       data:{handler:draft=>runtime.note(draft,host.state.focusedSessionOwner.get())}})
     ctx.registerSettingsPage?.({id:'devices', title:'Linked Work', icon:'git-merge',
@@ -2443,15 +2692,12 @@ export default {
         label: 'Open coordinating chat',
         keywords: ['linked', 'work', 'parent'],
         run: () => {
-          const parent = parentOf(
-            Object.values(registry.all()),
+          const parent = coordinatingChat(
+            runtime, registry,
             host.state.focusedSessionOwner.get(),
             host.state.focusedStoredSessionId.get()
           )
-          const session=host.state.focusedStoredSessionId.get(),owner=host.state.focusedSessionOwner.get()
-          const linked=runtime.parentFor(owner,session)
-          if(linked)void openThread(linked)
-          else if (parent) void openThread(parent)
+          if (parent) void openThread(parent)
           else warn('No unique coordinating chat for this thread.')
         },
       },
@@ -2490,25 +2736,34 @@ const setupMessages={
   update:'Update available',review:'Review in Settings → Plugins',ambiguous:'Conflicting profiles · resolve in Connections',
 }
 const setupActionable=r=>['install','enable','disabled','update'].includes(r.state)
-const setupCount=rows=>rows.filter(r=>r.selected && setupActionable(r)).length
-const setupKeys=rows=>JSON.stringify(rows.filter(r=>setupActionable(r) || r.state==='source').map(r=>[address(r),r.state,r.review?.sha || r.updateTarget]))
+
+function setupLabel(sources,device) {
+  const same=sources.filter(s=>s.label===device.label)
+  const index=same.findIndex(s=>s.connectionId===(device.route?.connectionId || device.connectionId))
+  return same.length>1 && index>=0?`${device.label} · device ${index+1}`:device.label
+}
 
 function SetupList({runtime,compact=false,scope}) {
   useValue(signal)
   const all=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
   const rows=scope?all.filter(row=>scope.includes(row)):all
   const selected=rows.filter(r=>r.selected && setupActionable(r))
-  const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[r.review.sha,r.review])).values()]
+  const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[JSON.stringify(r.review),r.review])).values()]
   const label=selected.every(r=>r.state==='update')?'Update':'Enable'
   const issue=runtime.failed()?'Could not refresh the connected profiles. Check your connection.':null
-  const apply=()=>void runtime.apply(revision,scope).catch(()=>warn('Review the setup results and check again.'))
+  const [future,setFuture]=useState([])
+  const eligible=compact?[]:[...new Map(selected.filter(r=>r.state==='install' && r.review && !r.review.notice &&
+    runtime.autoProfiles(r.install)?.sha!==r.review.sha).map(r=>[r.install,r])).values()]
+  const optIns=eligible.filter(row=>future.includes(row))
+  const caption=row=>setupLabel(runtime.fleet().sources,row)
+  const apply=()=>void runtime.apply(revision,scope,optIns).catch(()=>warn('Review the setup results and check again.'))
   const count=selected.length
   const containsActions=rows.some(setupActionable)
   const visible=setupRows(rows,compact)
   const summary=visible.length===rows.length?plural(rows.length,'profile'):`${rows.length-visible.length} ready · ${visible.length} to review`
   const rowsUI=h('div',{style:{maxHeight:compact?128:385,overflow:'auto'}},...visible.map(i=>{
     const r=rows[i]
-    const name=r.route?`${r.label} · ${r.route.targetProfile}`:r.label
+    const name=r.route?`${caption(r)} · ${r.route.targetProfile}`:r.label
     return h('div',{key:r.route?address(r)+i:name,style:{...line,paddingBlock:10}},
       r.route?h(AgentOrb,{size:25,profile:r.route.profile,connectionId:r.route.connectionId}):icon('remote'),
       title(name,[setupMessages[r.state] || 'Check this profile',r.version && `v${r.version}`].filter(Boolean).join(' · ')),
@@ -2519,7 +2774,7 @@ function SetupList({runtime,compact=false,scope}) {
   return h('section',{'aria-label':'Linked Work setup',style:panelBox},
     header(runtime.applying()?'Setting up profiles…':containsActions?'Set up Linked Work':'Linked Work profiles',busy?'Checking…':summary),
     issue?h('div',{role:'alert',style:line},issue):rowsUI,
-    ...reviews.map(r=>h('div',{key:r.sha,style:{...line,...note,margin:0,paddingBlock:10}},
+    ...reviews.map(r=>h('div',{key:JSON.stringify(r),style:{...line,...note,margin:0,paddingBlock:10}},
       h('div',null,'Runs this plugin on the selected profiles.'),
       h('details',null,h('summary',{style:{cursor:'pointer'}},r.fields.catalog_name?'Hermes catalog':r.fields.identifier?.startsWith('file:')?'Local Git package':r.fields.identifier,' · ',r.sha.slice(0,10)),
         h('div',null,r.fields.identifier || r.fields.catalog_name),h('code',null,r.sha)),
@@ -2527,6 +2782,11 @@ function SetupList({runtime,compact=false,scope}) {
       r.notice && h('span',null,r.notice))),
     rows.some(r=>r.state==='source') && h('div',{style:line},title('Choose a release source','Install from a Git source or select it in Linked Work settings.'),
       compact && ghost('Settings',openSettings)),
+    ...eligible.map(row=>h('label',{key:row.install,style:{...line,flexWrap:'nowrap'}},
+      h(Checkbox,{checked:future.includes(row),disabled:busy,'aria-label':'Auto-setup on '+caption(row),
+        onCheckedChange:v=>setFuture(old=>v===true?[...old,row]:old.filter(r=>r!==row))}),
+      title('Set up new profiles on '+caption(row),
+        `Automatically install and enable this exact release (${row.review.sha.slice(0,10)}). Skipped or disabled profiles stay untouched.`))),
     count>0 && h('div',{style:{...note,padding:'6px 16px'}},runtime.settings.read().deviceNames===true?
       'Agents can ask for the names of selected profiles. Change in Advanced.':
       'Device discovery is off. You can still name a destination in chat.'),
@@ -2538,34 +2798,73 @@ function SetupList({runtime,compact=false,scope}) {
           `${label} on ${plural(count,'profile')}`)))
 }
 
-function SetupNotice({runtime}) {
+function LinkedFooter({runtime,registry}) {
   useValue(signal)
-  const [expanded,setExpanded]=useState(false)
-  const rows=runtime.rows(),signature=setupKeys(rows)
+  const [open,setOpen]=useState(false),[listed,setListed]=useState(false)
+  const pinned=useRef(false),timer=useRef(),trigger=useRef(null)
+  useEffect(()=>{
+    setListed(!!trigger.current?.closest('[data-slot="sidebar-status"]'))
+    return ()=>clearTimeout(timer.current)
+  },[])
+  const cancel=()=>clearTimeout(timer.current)
+  const close=()=>{cancel();pinned.current=false;setOpen(false)}
+  const leave=e=>{
+    cancel()
+    if(!pinned.current && e.pointerType!=='touch')timer.current=setTimeout(close,250)
+  }
+  const toggle=e=>{
+    e.preventDefault()
+    cancel()
+    if(pinned.current)return close()
+    pinned.current=true;setOpen(true)
+  }
+  const enabled=runtime.settings.enabled(),rows=runtime.rows(),sources=runtime.fleet().sources
+  const online=sources.filter(s=>s.reachable).length
+  const review=rows.filter(r=>setupActionable(r)?r.selected:!['ready','next-chat','excluded','offline','working'].includes(r.state))
+  const issue=runtime.failed() || !!runtime.pendingPolicies()
+  const attention=enabled && (issue || review.length>0)
+  const state=!enabled?'Paused':issue?'Check settings':runtime.applying()?'Setting up…':
+    review.length?plural(review.length,'profile')+' to review':runtime.busy()?'Checking…':online?'Ready':'Offline'
+  const color=attention?'var(--portal-status-pending, var(--ui-orange))':muted
+  const detail=issue?'Some profile checks did not finish.':review.length && review.every(r=>['install','source','inspect'].includes(r.state))?
+    'Setup is optional for text tasks.':null
+  const trusted=sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).length
+  return h(SDK.Popover,{open,onOpenChange:next=>{if(!next)close()}},
+    h(SDK.PopoverTrigger,{asChild:true},h('button',{
+      ref:trigger,type:'button','aria-label':'Linked Work: '+state,'data-tone':attention?'review':'normal',
+      style:{display:'inline-flex',alignItems:'center',gap:6,paddingInline:5,cursor:'pointer'},
+      onPointerEnter:e=>{cancel();if(!e.buttons && e.pointerType!=='touch' && !pinned.current)timer.current=setTimeout(()=>setOpen(true),200)},
+      onPointerDown:cancel,onPointerLeave:leave,onClick:toggle,
+    },h(Codicon,{name:'git-merge',size:14,style:{color}}),listed && 'Linked Work · '+state)),
+    h(SDK.PopoverContent,{side:'top',align:'start',sideOffset:6,'aria-label':'Linked Work status',
+      style:{width:284,maxWidth:'calc(100vw - 24px)',padding:12,fontSize:12},
+      onPointerEnter:cancel,onPointerLeave:leave,onOpenAutoFocus:e=>{if(!pinned.current)e.preventDefault()},
+      onCloseAutoFocus:e=>{if(!pinned.current)e.preventDefault()},onFocusCapture:()=>{cancel();pinned.current=true}},
+      h('div',{style:{...flex,gap:8}},h(Codicon,{name:'git-merge',size:16,style:{color}}),
+        h('strong',{style:{fontSize:13,fontWeight:600}},'Linked Work')),
+      h('div',{style:{marginBlock:10,lineHeight:1.55}},
+        h('div',{role:'status',style:{color:attention?color:'inherit',fontWeight:500}},state),
+        enabled && h('div',{style:{color:muted}},plural(online,'device')+' online · '+plural(rows.filter(r=>r.route && r.state!=='excluded').length,'profile')),
+        enabled && detail && h('div',{style:{color:muted}},detail),
+        enabled && trusted>0 && h('div',{style:{color:muted}},'Auto-setup on '+plural(trusted,'device'))),
+      h(ThreadBack,{runtime,registry,close}),
+      h(Button,{variant:'secondary',size:'sm',style:{width:'100%'},onClick:()=>{close();openSettings()}},icon('settings-gear'),'Open settings')))
+}
+
+function ThreadBack({runtime,registry,close}) {
+  useValue(signal)
   const owner=useValue(host.state.focusedSessionOwner)
   const sid=useValue(host.state.focusedStoredSessionId)
-  const back=runtime.parentFor(owner,sid)
+  const back=coordinatingChat(runtime,registry,owner,sid)
   if(back)return h('div',{style:{...flex,padding:'3px 8px',gap:6,fontSize:13,flexWrap:'wrap'}},
-    icon('link'),h('span',{style:{...grow,color:muted,overflowWrap:'anywhere'}},back.title+' · Linked thread'),
-    ghost('Back to '+back.label,()=>{
-      const current=runtime.parentFor(host.state.focusedSessionOwner.get(),host.state.focusedStoredSessionId.get())
+    icon('git-merge'),h('span',{style:{...grow,color:muted,overflowWrap:'anywhere'}},back.title?back.title+' · Linked thread':'Linked thread'),
+    ghost('Back to '+(back.label || back.route.targetProfile),()=>{
+      const current=focused(sid,owner) && coordinatingChat(runtime,registry,owner,sid)
+      close()
       if(current && current.stored===back.stored && sameRoute(current,back))void openThread(current)
       else warn('The linked connection changed. Reconnect and try again.')
     },{title:'Open coordinating chat · '+back.route.targetProfile}))
-  if(!runtime.settings.enabled())return null
-  // Missing receivers are optional for text. Ask in the task card when files
-  // need one; keep new connections discoverable in Manage linked devices.
-  const origin=rows.find(r=>r.route && owns(r.route,owner))
-  if(!expanded && readyRow(origin) && !rows.some(r=>r.selected && ['enable','update'].includes(r.state)))return null
-  const count=setupCount(rows)
-  const missing=rows.filter(r=>r.state==='source').length
-  if(!expanded && (runtime.storage.get('dismissed',null)===signature || (!count && !missing)))return null
-  return h('div',{style:{padding:'4px 8px',maxHeight:'min(440px, 60vh)',overflow:'auto'}},
-    h('div',{style:{...flex,flexWrap:'wrap',fontSize:13}},icon('git-merge'),
-      h('span',{style:grow},'Linked Work',count?' · '+plural(count,'profile')+' to set up':''),
-      ghost(expanded?'Hide':'Review profiles',()=>setExpanded(!expanded)),
-      ghost('Dismiss',()=>{runtime.storage.set('dismissed',signature);setExpanded(false);refresh()})),
-    expanded && h(SetupList,{runtime,compact:true}))
+  return null
 }
 
 function LinkedSettings({runtime,legacy}) {
@@ -2593,10 +2892,15 @@ function LinkedSettings({runtime,legacy}) {
       ghost('Check now',()=>void runtime.scan(),{disabled:runtime.busy()})),
     sources.some(s=>!s.reachable) && h('p',{style:note},'Offline devices may still be working. Reconnect to confirm settings.'),
     enabled && h('div',null,
+      h('p',{style:note},'Text tasks work without an install on the worker. Set up profiles here for projects and handover.'),
       ...sources.filter(s=>s.installId).map(s=>h('div',{key:s.connectionId,style:flatRow},icon('device-desktop'),
-        title(s.label,s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
-        h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+s.label,
+        title(setupLabel(sources,s),s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
+        h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+setupLabel(sources,s),
           onCheckedChange:v=>void change(()=>runtime.exclude(s.installId,!v))}))),
+      ...sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).map(s=>
+        h('div',{key:'future-'+s.connectionId,style:flatRow},icon('git-merge'),
+          title('Auto-setup on '+setupLabel(sources,s),'Enabled for new profiles · release '+runtime.autoProfiles(s.installId).sha.slice(0,10)),
+          ghost('Turn off',()=>void change(()=>runtime.revokeAutoProfiles(s.installId)),{'aria-label':'Turn off auto-setup on '+setupLabel(sources,s)}))),
       h(SetupList,{runtime}),
       h('details',{style:{paddingBlock:12}},h('summary',{style:{cursor:'pointer'}},'Advanced'),
         h('div',{style:flatRow},title('Device names','Let agents in focused chats discover the enabled names shown here. Turn off and on to approve renamed devices.'),
@@ -2820,6 +3124,35 @@ function InterruptedReview({runtime,parent,batch,items,rows,after}) {
       items && !resetOnly && h(Button,{size:'sm',disabled:busy || !ready,onClick:()=>void act(false)},'Resume launch')))
 }
 
+// Only a stored proposal can match a fresh composer request. Never promote
+// an open review (including edited choices) on a later profile refresh.
+function PendingBatch({requestRef,...props}) {
+  const {runtime,parent,batch,items,after,suspended}=props
+  const [checking,setChecking]=useState(!!requestRef && !suspended)
+  const tried=useRef(false)
+  useEffect(()=>{
+    if(!checking || tried.current)return
+    tried.current=true
+    const permit=runtime.claimLaunch(parent,requestRef,items)
+    if(!permit || suspended){setChecking(false);return}
+    const choices=items.map(()=>({target:permit.target,pick:{}}))
+    async function launch(){
+      try {
+        await startReviewed(runtime,{parent,batch,items,choices,focused:permit.valid,authorize:permit.check})
+        void runtime.pump()
+      } catch {
+        // Reservation or activation may have succeeded. Reread this exact
+        // batch; never retry automatically or create a replacement batch.
+      } finally {
+        await after()
+        setChecking(false)
+      }
+    }
+    void launch()
+  },[checking])
+  return checking?header('Checking linked work…',plural(items.length,'thread')):h(ReviewBatch,props)
+}
+
 function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
   const revision=runtime.revision()
   const checked=useRef(revision)
@@ -2831,14 +3164,15 @@ function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
     enabled:ready,
     queryFn:async()=>{
       await verify(host,parent)
-      const source=items || normalizeItems((await pluginRequest(host,parent,'proposal',{batch})).items)
+      const proposal=items?null:await pluginRequest(host,parent,'proposal',{batch})
+      const source=items || normalizeItems(proposal.items)
       insist(source)
       const result=await pluginRequest(host,parent,'batch',{batch})
       const digest=await fingerprint(source)
       const jobs=result.jobs
       insist(Array.isArray(jobs) && (!jobs.length || (jobs.length===source.length && jobs.every((j,i)=>
         ownerOf(parent,j) && j.batch===batch && j.slot===i+1 && j.proposal===digest))))
-      return {jobs,source,digest,revision}
+      return {jobs,source,digest,revision,requestRef:proposal?.request_ref}
     },retry:false,refetchInterval:query=>query.state.data?.jobs?.length?5000:15000,gcTime:0,
   })
   // Inventory changes invalidate the read, not the user's draft. A brand new
@@ -2867,7 +3201,8 @@ function LiveBatch({runtime,parent,batch,items,owner,registry,recordKey}) {
     // read or inline setup. Never offer an action from an unverified batch.
     const notice=warning || (setup && h(SetupList,{runtime,compact:true}))
     const suspended=!!notice || (ready && query.data.revision!==revision)
-    return h('div',null,notice,h('div',{hidden:!!notice},h(ReviewBatch,{
+    return h('div',null,notice,h('div',{hidden:!!notice},h(PendingBatch,{
+      requestRef:query.data?.requestRef,
       key:query.data?.digest || JSON.stringify(source),runtime,batch,parent,items:source,owner,
       registry,recordKey,manual:manual && !ready,suspended,after:()=>ready && query.refetch()})))
   }

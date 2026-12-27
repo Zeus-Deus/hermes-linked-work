@@ -12,9 +12,9 @@ Ask another Hermes profile to take a task, even on a different computer. Follow 
 
 **Recommended:** In Hermes Desktop, open **Manage plugins → Install from Git** (+), paste `Zeus-Deus/hermes-linked-work` and click **Install**. This enables both the agent and the chat cards. No restart needed.
 
-Try *Use Linked Work to ask Studio’s tester to reply READY.* Name your device and profile or pick them in the review card, then click **Start thread**.
+Try *Use Linked Work to ask Studio’s tester to reply READY.* Substitute your device and profile. With **Approvals Off**, a clear text request can start automatically. Otherwise, check the card and click **Start thread**.
 
-Text tasks need no setup on the worker. For files, approve the receiving profile in the chat when prompted. Keep Desktop connected for replies.
+Text tasks need no setup on the worker. Remote permissions still apply. For files, approve the receiving profile in the chat when prompted. Keep Desktop connected for replies. Hover over the **Linked Work** footer icon for status. Amber means there’s something to review. Click **Open settings** to manage profiles.
 
 **Sidebar:** The latest [Activity plugin](https://github.com/Zeus-Deus/hermes-activity) groups linked threads automatically. Built-in Chats needs the [Desktop grouping branch](https://github.com/Zeus-Deus/hermes-agent/tree/feat/desktop-session-links) until it ships upstream. Without it, threads appear separately and work the same way.
 
@@ -43,4 +43,4 @@ hermes plugins remove hermes-linked-work
 
 This removes the plugin from the current profile, not other profiles or saved work.
 
-[Setup, file sharing and recovery](GUIDE.md) · 0.8.0 preview · Screenshots from Linux with demo profiles and scripted replies.
+[Setup, file sharing and recovery](GUIDE.md) · 0.9.0 preview · Screenshots from Linux with demo profiles and scripted replies.

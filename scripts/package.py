@@ -17,7 +17,7 @@ docs/screens/review.png docs/screens/progress.png docs/screens/changes.png'''.sp
 SOURCE = [
     *RUNTIME, '.gitignore', 'build.mjs', 'scripts/package.py', 'tests/e2e/README.md',
     *('src/' + stem + '.mjs' for stem in
-      'auto chat core desktop dispatch handoff links models panel project-ui relay runtime settings setup transfer'.split()),
+      'auto chat core desktop dispatch handoff launch links models panel project-ui relay runtime settings setup transfer'.split()),
     *('tests/e2e/' + name for name in
       'catalog.mjs desktop.mjs gateways.py git_fixture.py journey.mjs reuse.py review.mjs seed.py ssh_peer.py updates.py'.split()),
     *('tests/test_' + stem + '.py' for stem in

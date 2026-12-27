@@ -55,10 +55,12 @@ Replace `https` and the output path for each case:
 
 | Scenario | What it checks |
 | --- | --- |
-| `picker` | Start with no shared labels. Use the actual devices and propose tools, choose a profile locally, verify no submission until Start and a single reply. |
+| `auto-files` / `auto-deny` | An unexpected project request holds all three tasks. A manual destination still asks about a command after automatic start; deny it once. |
+| `auto` / `review` | The same three-thread composer request with coordinator approvals off or manual. Real stored proposal, manual workers, exactly one reply per task. |
+| `picker` | Check the amber footer (and neutral in `review`), hover without stealing focus, pin, dismiss, open settings and return. Start with no shared labels. Use the actual devices and propose tools, choose a profile locally, verify no submission until Start and a single reply. |
 | `quick` | Install from Git in Desktop via the loopback HTTPS fixture. No settings or UI toggle. Verify the README text round trip with no receiver, then review only the selected destination for project files. Stop at the file picker before submitting the project. |
 | `offline` | Untracked local package on each profile, CLI activation on the first one, native Desktop toggle, batch enable of the remaining two profiles, and a reviewed READY reply. No package Git server. Hermes itself may still provision its runtime dependencies. |
-| `https` | Temporary loopback HTTPS Git origin, real native install and Desktop opt-in, reviewed batch, new profile and later gateway, device labels off/on, custom workspace location and reset. |
+| `https` | Temporary loopback HTTPS Git origin, real native install and Desktop opt-in, reviewed batch, opt-in setup of a new profile, later gateway requiring review, device labels off/on, custom workspace location and reset. |
 | `setup` | Local Git fixture with a test-only source injection; separate from the unmodified tracked-install test. |
 | `approval` | A real pending command denied once from the source card. No lasting grants or retries. |
 | `project` | File selection and exclusions, LFS and submodule handling, omitted-entry count, diff, optional review checkout and patch, apply after disconnecting that checkout, and a second profile verifying updated bytes. |

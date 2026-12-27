@@ -18,25 +18,34 @@ const setupMessages={
   update:'Update available',review:'Review in Settings → Plugins',ambiguous:'Conflicting profiles · resolve in Connections',
 }
 const setupActionable=r=>['install','enable','disabled','update'].includes(r.state)
-const setupCount=rows=>rows.filter(r=>r.selected && setupActionable(r)).length
-const setupKeys=rows=>JSON.stringify(rows.filter(r=>setupActionable(r) || r.state==='source').map(r=>[address(r),r.state,r.review?.sha || r.updateTarget]))
+
+function setupLabel(sources,device) {
+  const same=sources.filter(s=>s.label===device.label)
+  const index=same.findIndex(s=>s.connectionId===(device.route?.connectionId || device.connectionId))
+  return same.length>1 && index>=0?`${device.label} · device ${index+1}`:device.label
+}
 
 function SetupList({runtime,compact=false,scope}) {
   useValue(signal)
   const all=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
   const rows=scope?all.filter(row=>scope.includes(row)):all
   const selected=rows.filter(r=>r.selected && setupActionable(r))
-  const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[r.review.sha,r.review])).values()]
+  const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[JSON.stringify(r.review),r.review])).values()]
   const label=selected.every(r=>r.state==='update')?'Update':'Enable'
   const issue=runtime.failed()?'Could not refresh the connected profiles. Check your connection.':null
-  const apply=()=>void runtime.apply(revision,scope).catch(()=>warn('Review the setup results and check again.'))
+  const [future,setFuture]=useState([])
+  const eligible=compact?[]:[...new Map(selected.filter(r=>r.state==='install' && r.review && !r.review.notice &&
+    runtime.autoProfiles(r.install)?.sha!==r.review.sha).map(r=>[r.install,r])).values()]
+  const optIns=eligible.filter(row=>future.includes(row))
+  const caption=row=>setupLabel(runtime.fleet().sources,row)
+  const apply=()=>void runtime.apply(revision,scope,optIns).catch(()=>warn('Review the setup results and check again.'))
   const count=selected.length
   const containsActions=rows.some(setupActionable)
   const visible=setupRows(rows,compact)
   const summary=visible.length===rows.length?plural(rows.length,'profile'):`${rows.length-visible.length} ready · ${visible.length} to review`
   const rowsUI=h('div',{style:{maxHeight:compact?128:385,overflow:'auto'}},...visible.map(i=>{
     const r=rows[i]
-    const name=r.route?`${r.label} · ${r.route.targetProfile}`:r.label
+    const name=r.route?`${caption(r)} · ${r.route.targetProfile}`:r.label
     return h('div',{key:r.route?address(r)+i:name,style:{...line,paddingBlock:10}},
       r.route?h(AgentOrb,{size:25,profile:r.route.profile,connectionId:r.route.connectionId}):icon('remote'),
       title(name,[setupMessages[r.state] || 'Check this profile',r.version && `v${r.version}`].filter(Boolean).join(' · ')),
@@ -47,7 +56,7 @@ function SetupList({runtime,compact=false,scope}) {
   return h('section',{'aria-label':'Linked Work setup',style:panelBox},
     header(runtime.applying()?'Setting up profiles…':containsActions?'Set up Linked Work':'Linked Work profiles',busy?'Checking…':summary),
     issue?h('div',{role:'alert',style:line},issue):rowsUI,
-    ...reviews.map(r=>h('div',{key:r.sha,style:{...line,...note,margin:0,paddingBlock:10}},
+    ...reviews.map(r=>h('div',{key:JSON.stringify(r),style:{...line,...note,margin:0,paddingBlock:10}},
       h('div',null,'Runs this plugin on the selected profiles.'),
       h('details',null,h('summary',{style:{cursor:'pointer'}},r.fields.catalog_name?'Hermes catalog':r.fields.identifier?.startsWith('file:')?'Local Git package':r.fields.identifier,' · ',r.sha.slice(0,10)),
         h('div',null,r.fields.identifier || r.fields.catalog_name),h('code',null,r.sha)),
@@ -55,6 +64,11 @@ function SetupList({runtime,compact=false,scope}) {
       r.notice && h('span',null,r.notice))),
     rows.some(r=>r.state==='source') && h('div',{style:line},title('Choose a release source','Install from a Git source or select it in Linked Work settings.'),
       compact && ghost('Settings',openSettings)),
+    ...eligible.map(row=>h('label',{key:row.install,style:{...line,flexWrap:'nowrap'}},
+      h(Checkbox,{checked:future.includes(row),disabled:busy,'aria-label':'Auto-setup on '+caption(row),
+        onCheckedChange:v=>setFuture(old=>v===true?[...old,row]:old.filter(r=>r!==row))}),
+      title('Set up new profiles on '+caption(row),
+        `Automatically install and enable this exact release (${row.review.sha.slice(0,10)}). Skipped or disabled profiles stay untouched.`))),
     count>0 && h('div',{style:{...note,padding:'6px 16px'}},runtime.settings.read().deviceNames===true?
       'Agents can ask for the names of selected profiles. Change in Advanced.':
       'Device discovery is off. You can still name a destination in chat.'),
@@ -66,34 +80,73 @@ function SetupList({runtime,compact=false,scope}) {
           `${label} on ${plural(count,'profile')}`)))
 }
 
-function SetupNotice({runtime}) {
+function LinkedFooter({runtime,registry}) {
   useValue(signal)
-  const [expanded,setExpanded]=useState(false)
-  const rows=runtime.rows(),signature=setupKeys(rows)
+  const [open,setOpen]=useState(false),[listed,setListed]=useState(false)
+  const pinned=useRef(false),timer=useRef(),trigger=useRef(null)
+  useEffect(()=>{
+    setListed(!!trigger.current?.closest('[data-slot="sidebar-status"]'))
+    return ()=>clearTimeout(timer.current)
+  },[])
+  const cancel=()=>clearTimeout(timer.current)
+  const close=()=>{cancel();pinned.current=false;setOpen(false)}
+  const leave=e=>{
+    cancel()
+    if(!pinned.current && e.pointerType!=='touch')timer.current=setTimeout(close,250)
+  }
+  const toggle=e=>{
+    e.preventDefault()
+    cancel()
+    if(pinned.current)return close()
+    pinned.current=true;setOpen(true)
+  }
+  const enabled=runtime.settings.enabled(),rows=runtime.rows(),sources=runtime.fleet().sources
+  const online=sources.filter(s=>s.reachable).length
+  const review=rows.filter(r=>setupActionable(r)?r.selected:!['ready','next-chat','excluded','offline','working'].includes(r.state))
+  const issue=runtime.failed() || !!runtime.pendingPolicies()
+  const attention=enabled && (issue || review.length>0)
+  const state=!enabled?'Paused':issue?'Check settings':runtime.applying()?'Setting up…':
+    review.length?plural(review.length,'profile')+' to review':runtime.busy()?'Checking…':online?'Ready':'Offline'
+  const color=attention?'var(--portal-status-pending, var(--ui-orange))':muted
+  const detail=issue?'Some profile checks did not finish.':review.length && review.every(r=>['install','source','inspect'].includes(r.state))?
+    'Setup is optional for text tasks.':null
+  const trusted=sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).length
+  return h(SDK.Popover,{open,onOpenChange:next=>{if(!next)close()}},
+    h(SDK.PopoverTrigger,{asChild:true},h('button',{
+      ref:trigger,type:'button','aria-label':'Linked Work: '+state,'data-tone':attention?'review':'normal',
+      style:{display:'inline-flex',alignItems:'center',gap:6,paddingInline:5,cursor:'pointer'},
+      onPointerEnter:e=>{cancel();if(!e.buttons && e.pointerType!=='touch' && !pinned.current)timer.current=setTimeout(()=>setOpen(true),200)},
+      onPointerDown:cancel,onPointerLeave:leave,onClick:toggle,
+    },h(Codicon,{name:'git-merge',size:14,style:{color}}),listed && 'Linked Work · '+state)),
+    h(SDK.PopoverContent,{side:'top',align:'start',sideOffset:6,'aria-label':'Linked Work status',
+      style:{width:284,maxWidth:'calc(100vw - 24px)',padding:12,fontSize:12},
+      onPointerEnter:cancel,onPointerLeave:leave,onOpenAutoFocus:e=>{if(!pinned.current)e.preventDefault()},
+      onCloseAutoFocus:e=>{if(!pinned.current)e.preventDefault()},onFocusCapture:()=>{cancel();pinned.current=true}},
+      h('div',{style:{...flex,gap:8}},h(Codicon,{name:'git-merge',size:16,style:{color}}),
+        h('strong',{style:{fontSize:13,fontWeight:600}},'Linked Work')),
+      h('div',{style:{marginBlock:10,lineHeight:1.55}},
+        h('div',{role:'status',style:{color:attention?color:'inherit',fontWeight:500}},state),
+        enabled && h('div',{style:{color:muted}},plural(online,'device')+' online · '+plural(rows.filter(r=>r.route && r.state!=='excluded').length,'profile')),
+        enabled && detail && h('div',{style:{color:muted}},detail),
+        enabled && trusted>0 && h('div',{style:{color:muted}},'Auto-setup on '+plural(trusted,'device'))),
+      h(ThreadBack,{runtime,registry,close}),
+      h(Button,{variant:'secondary',size:'sm',style:{width:'100%'},onClick:()=>{close();openSettings()}},icon('settings-gear'),'Open settings')))
+}
+
+function ThreadBack({runtime,registry,close}) {
+  useValue(signal)
   const owner=useValue(host.state.focusedSessionOwner)
   const sid=useValue(host.state.focusedStoredSessionId)
-  const back=runtime.parentFor(owner,sid)
+  const back=coordinatingChat(runtime,registry,owner,sid)
   if(back)return h('div',{style:{...flex,padding:'3px 8px',gap:6,fontSize:13,flexWrap:'wrap'}},
-    icon('link'),h('span',{style:{...grow,color:muted,overflowWrap:'anywhere'}},back.title+' · Linked thread'),
-    ghost('Back to '+back.label,()=>{
-      const current=runtime.parentFor(host.state.focusedSessionOwner.get(),host.state.focusedStoredSessionId.get())
+    icon('git-merge'),h('span',{style:{...grow,color:muted,overflowWrap:'anywhere'}},back.title?back.title+' · Linked thread':'Linked thread'),
+    ghost('Back to '+(back.label || back.route.targetProfile),()=>{
+      const current=focused(sid,owner) && coordinatingChat(runtime,registry,owner,sid)
+      close()
       if(current && current.stored===back.stored && sameRoute(current,back))void openThread(current)
       else warn('The linked connection changed. Reconnect and try again.')
     },{title:'Open coordinating chat · '+back.route.targetProfile}))
-  if(!runtime.settings.enabled())return null
-  // Missing receivers are optional for text. Ask in the task card when files
-  // need one; keep new connections discoverable in Manage linked devices.
-  const origin=rows.find(r=>r.route && owns(r.route,owner))
-  if(!expanded && readyRow(origin) && !rows.some(r=>r.selected && ['enable','update'].includes(r.state)))return null
-  const count=setupCount(rows)
-  const missing=rows.filter(r=>r.state==='source').length
-  if(!expanded && (runtime.storage.get('dismissed',null)===signature || (!count && !missing)))return null
-  return h('div',{style:{padding:'4px 8px',maxHeight:'min(440px, 60vh)',overflow:'auto'}},
-    h('div',{style:{...flex,flexWrap:'wrap',fontSize:13}},icon('git-merge'),
-      h('span',{style:grow},'Linked Work',count?' · '+plural(count,'profile')+' to set up':''),
-      ghost(expanded?'Hide':'Review profiles',()=>setExpanded(!expanded)),
-      ghost('Dismiss',()=>{runtime.storage.set('dismissed',signature);setExpanded(false);refresh()})),
-    expanded && h(SetupList,{runtime,compact:true}))
+  return null
 }
 
 function LinkedSettings({runtime,legacy}) {
@@ -121,10 +174,15 @@ function LinkedSettings({runtime,legacy}) {
       ghost('Check now',()=>void runtime.scan(),{disabled:runtime.busy()})),
     sources.some(s=>!s.reachable) && h('p',{style:note},'Offline devices may still be working. Reconnect to confirm settings.'),
     enabled && h('div',null,
+      h('p',{style:note},'Text tasks work without an install on the worker. Set up profiles here for projects and handover.'),
       ...sources.filter(s=>s.installId).map(s=>h('div',{key:s.connectionId,style:flatRow},icon('device-desktop'),
-        title(s.label,s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
-        h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+s.label,
+        title(setupLabel(sources,s),s.reachable?plural(runtime.fleet().agents.filter(a=>a.connectionId===s.connectionId).length,'profile'):'Offline'),
+        h(Switch,{checked:settings.allows(s.installId),disabled:busy,'aria-label':'Use '+setupLabel(sources,s),
           onCheckedChange:v=>void change(()=>runtime.exclude(s.installId,!v))}))),
+      ...sources.filter(s=>s.installId && runtime.autoProfiles(s.installId)).map(s=>
+        h('div',{key:'future-'+s.connectionId,style:flatRow},icon('git-merge'),
+          title('Auto-setup on '+setupLabel(sources,s),'Enabled for new profiles · release '+runtime.autoProfiles(s.installId).sha.slice(0,10)),
+          ghost('Turn off',()=>void change(()=>runtime.revokeAutoProfiles(s.installId)),{'aria-label':'Turn off auto-setup on '+setupLabel(sources,s)}))),
       h(SetupList,{runtime}),
       h('details',{style:{paddingBlock:12}},h('summary',{style:{cursor:'pointer'}},'Advanced'),
         h('div',{style:flatRow},title('Device names','Let agents in focused chats discover the enabled names shown here. Turn off and on to approve renamed devices.'),

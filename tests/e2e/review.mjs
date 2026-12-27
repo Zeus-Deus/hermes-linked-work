@@ -59,7 +59,7 @@ globalThis.sdk={host,useQuery,atom,useValue,Button:({variant,size,...props})=>h(
 const client=new QueryClient({defaultOptions:{queries:{retry:false,gcTime:0}}})
 const linkKey=['hermes-linked-work','session-links','v1']
 globalThis.sdk.queryClient=client
-const sdk='export const {host,useQuery,atom,useValue,Button,Checkbox,Switch,Input,Codicon,AgentOrb,queryClient}=globalThis.sdk;export const SESSION_LINKS_AREA="sessionList.links",COMPOSER_AREAS={},TRANSCRIPT_DIRECTIVE_AREA="directives",SESSION_ROW_AREAS={},PALETTE_AREA="palette",APPROVAL_RESPOND_TIMEOUT_MS=14000;'
+const sdk='export const {host,useQuery,atom,useValue,Button,Checkbox,Switch,Input,Codicon,AgentOrb,queryClient}=globalThis.sdk;export const Popover=({open,children})=>open?children:children[0],PopoverTrigger=({children})=>children,PopoverContent=({children})=>children,STATUSBAR_AREAS={right:"statusBar.right"},SESSION_LINKS_AREA="sessionList.links",COMPOSER_AREAS={top:"composer.top"},TRANSCRIPT_DIRECTIVE_AREA="directives",SESSION_ROW_AREAS={},PALETTE_AREA="palette",APPROVAL_RESPOND_TIMEOUT_MS=14000;'
 const reactURL=pathToFileURL(load.resolve('react')).href
 const hooks=registerHooks({resolve(id,context,next){
  if(id==='@hermes/plugin-sdk')return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(sdk)}
@@ -184,9 +184,33 @@ try {
  screen.rerender(mount({id:'quick',machine1:'Studio',profile1:'tester',task1:'Reply READY.'}))
  await screen.findByText(/Worker only/);await waitFor(()=>assert(!button().disabled))
  assert(!screen.queryByRole('region',{name:'Linked Work setup'}))
- const notice=render(contributions.get('setup').render())
- assert.equal(notice.container.textContent,'','An optional receiver must not prompt for setup in ordinary chats')
- notice.unmount()
+ const footer=contributions.get('footer')
+ assert.equal(footer?.area,'statusBar.right','Linked Work belongs in the right footer group')
+ assert.equal(footer.data.toggleLabel,'Linked Work')
+ assert(![...contributions.values()].some(c=>c.area==='composer.top'))
+ const notice=render(h(footer.data.render))
+ const status=notice.getByRole('button',{name:/Linked Work:/})
+ assert.equal(status.dataset.tone,'review')
+ assert.equal(notice.container.textContent,'','No permanent footer text or expanded setup')
+ fireEvent.click(status)
+ await notice.findByRole('button',{name:'Open settings'})
+ assert(!notice.queryByRole('region',{name:'Linked Work setup'}))
+ fireEvent.click(status);notice.unmount()
+ // Manual batches have client receipts without a corresponding gateway job.
+ const original=state.focusedSessionOwner.get(),opened=[]
+ host.openSession=async(sid,opts)=>opened.push([sid,opts.profile])
+ const route={connectionId:'c1',profile:'laptop/main',targetProfile:'default',mode:'remote'}
+ const worker={connectionId:'c2',profile:'studio/test',targetProfile:'tester',mode:'remote'}
+ ctx.storage.set('links-v1',{legacy:{parent:{stored:'local-old',install:'origin',route},
+   jobs:[{stored:'local-manual',install:'bare',route:worker,state:'accepted'}]}})
+ await act(async()=>{state.focusedSessionOwner.set(worker);state.focusedStoredSessionId.set('local-manual')})
+ const legacy=render(h(footer.data.render))
+ fireEvent.click(legacy.getByRole('button',{name:/Linked Work:/}))
+ const back=legacy.queryByRole('button',{name:'Back to Laptop'})
+ assert(back,'Manual receipts must offer the same Back action as the palette')
+ fireEvent.click(back);await waitFor(()=>assert.deepEqual(opened,[['local-old','laptop/main']]))
+ legacy.unmount();ctx.storage.delete('links-v1')
+ await act(async()=>{state.focusedSessionOwner.set(original);state.focusedStoredSessionId.set('local-stable')})
  screen.rerender(mount({id:'files',machine1:'Studio',profile1:'tester',task1:'Review.',project1:'current'}))
  const setup=await screen.findByRole('region',{name:'Linked Work setup'})
  assert(setup.textContent.includes('Studio · tester'))
@@ -215,4 +239,15 @@ try {
  console.log('PASS independent policy failures visible; refresh does not grant access.')
  assert.deepEqual(links.get(),[]);assert.deepEqual(client.getQueryData(linkKey),[])
  console.log('PASS older work, late Activity mount, native grouping and replacement identity cleanup.')
+ fleet.sources[0].label='Studio'
+ fleet.agents[0].connectionLabel='Studio'
+ ctx.storage.set('future-profiles-v1-origin',{id:'left',sha:'a'.repeat(40)})
+ ctx.storage.set('future-profiles-v1-third',{id:'right',sha:'a'.repeat(40)})
+ await act(async()=>{tick()})
+ await waitFor(()=>assert.equal(screen.getAllByRole('switch',{name:/Use Studio · device [12]$/}).length,2))
+ const revoke=screen.getByRole('button',{name:'Turn off auto-setup on Studio · device 2'})
+ fireEvent.click(revoke)
+ await waitFor(()=>assert(!screen.queryByRole('button',{name:'Turn off auto-setup on Studio · device 2'})))
+ assert(screen.getByRole('button',{name:'Turn off auto-setup on Studio · device 1'}))
+ console.log('PASS duplicate names have distinct setup controls; only one grant was revoked.')
 } finally {cleanup();disposals.forEach(f=>f());hooks.deregister();client.clear();dom.window.close()}

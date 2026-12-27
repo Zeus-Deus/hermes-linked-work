@@ -1,7 +1,7 @@
 ---
 name: linked-work
 description: Coordinate reviewed work on connected Hermes devices.
-version: 0.8.0
+version: 0.9.0
 author: Linked Work contributors
 platforms: [linux, macos, windows]
 metadata:
@@ -25,7 +25,7 @@ The operator has Linked Work in Desktop. The coordinating profile needs the agen
 
 For an assignment, call `linked_worker` with `action=propose` directly (discover it with `tool_search` if deferred). Do not look up devices first. Use the name the person typed as `machine`, even if it is not listed. For “ask Studio's default profile to reply READY”, propose `machine="Studio"`, `profile="default"`, `task="Reply READY."`.
 
-Each item in `tasks` needs a self-contained, single-line `task`. Supply a short `title`. Omit `machine` or `profile` if unspecified or unclear. Desktop shows a local picker for missing or unmatched destinations. Never ask the user to type a connection label or profile. Do not invent IDs, profiles or launch permissions. Show the returned `card` exactly, alone on a line, not in a code block. Wait for the user to start it. Do not also delegate locally.
+Each item in `tasks` needs a self-contained, single-line `task`. Supply a short `title`. Omit `machine` or `profile` if unspecified or unclear. Desktop shows a local picker for missing or unmatched destinations. Never ask the user to type a connection label or profile. Do not invent IDs, profiles or launch permissions. Show the returned `card` exactly, alone on a line, not in a code block. If the current Desktop note supplies `request_ref`, copy it exactly alongside `tasks` in one `propose` call. Never invent, reuse or put it in a brief or visible reply. Desktop can start a matching text request under Approvals Off; otherwise it shows a review. Do not claim execution or ask for another confirmation. Do not also delegate locally.
 
 Use `action=devices` only when asked to list devices. The result contains shared or previously reviewed labels, not the full list of connections. An empty result never blocks a proposal.
 

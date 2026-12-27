@@ -3,11 +3,11 @@ import * as SDK from '@hermes/plugin-sdk'
 import { host, TRANSCRIPT_DIRECTIVE_AREA, SESSION_ROW_AREAS, PALETTE_AREA, APPROVAL_RESPOND_TIMEOUT_MS, useQuery, Codicon, Button, AgentOrb, atom, useValue } from '@hermes/plugin-sdk'
 import { clean, plan, options, routeOf } from './core.mjs'
 import { verify, start, respond, status, draft, preview } from './dispatch.mjs'
-import { batchKey, parentOf, owns, book, fingerprint, sidebarLinks } from './links.mjs'
+import { batchKey, localSession, owns, book, fingerprint, sidebarLinks } from './links.mjs'
 import { control, handoff, inspectBatch, managedStatus } from './auto.mjs'
 import { membership, connected, modeFor, prepareRelay } from './relay.mjs'
 import { runRelay } from './settings.mjs'
-import { locate, targetsOf } from './setup.mjs'
+import { locate, sameRoute, targetsOf } from './setup.mjs'
 
 const border = '1px solid var(--ui-stroke-secondary)'
 const muted = 'var(--ui-text-secondary)'
@@ -45,6 +45,35 @@ function destination(fleet, route) {
   const source = fleet.sources.find((s) => s.connectionId === route.connectionId)
   if (!source?.reachable || !clean(source.installId)) throw Error('Machine identity unavailable.')
   return { route, install: source.installId }
+}
+
+function coordinatingChat(runtime, registry, owner, sid) {
+  const linked = runtime.parentFor(owner, sid)
+  if (linked) return linked
+  if (!owner || !localSession(sid) || !runtime.active() || runtime.failed() || !runtime.settings.enabled()) return
+
+  // Client receipts cannot follow a profile onto a different connection.
+  const targets = targetsOf(runtime.fleet())
+  function pinned(receipt) {
+    if (!receipt?.route || !localSession(receipt.stored)) return
+    const { install, route } = receipt
+    const target = locate(targets, install, route.targetProfile)
+    if (sameRoute(target, receipt) && runtime.settings.allows(install, route.targetProfile) &&
+        targets.filter(t => owns(t.route, route)).length === 1) return target
+  }
+  let match
+  for (const record of Object.values(registry.all())) {
+    if (!Array.isArray(record?.jobs)) continue
+    for (const job of record.jobs) {
+      if (job?.stored !== sid || !job.route || !owns(job.route, owner)) continue
+      if (match || !pinned(job) || job.state === 'blocked' || (!job.batch && job.state !== 'accepted')) return
+      const parent = pinned(record.parent)
+      if (!parent || (record.parent.stored === sid && sameRoute(parent, job))) return
+      if (job.relay && !connected(registry.links, record.parent, job)) return
+      match = { ...parent, stored: record.parent.stored }
+    }
+  }
+  return match
 }
 
 async function openThread(job) {
@@ -336,7 +365,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.8.0',
+  version: '0.9.0',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
@@ -345,7 +374,8 @@ export default {
     registry.links = membership(ctx.storage)
     registerSidebar(ctx,runtime,registry)
     registry.relay = runRelay(ctx, registry, registry.links, refresh, runtime)
-    ctx.register({id:'setup',area:COMPOSER_AREAS.top,render:()=>h(SetupNotice,{runtime})})
+    ctx.register({id:'footer',area:SDK.STATUSBAR_AREAS.right,
+      data:{id:id+':footer',toggleLabel:'Linked Work',render:()=>h(LinkedFooter,{runtime,registry})}})
     ctx.register({id:'guide',area:COMPOSER_AREAS.middleware,
       data:{handler:draft=>runtime.note(draft,host.state.focusedSessionOwner.get())}})
     ctx.registerSettingsPage?.({id:'devices', title:'Linked Work', icon:'git-merge',
@@ -360,15 +390,12 @@ export default {
         label: 'Open coordinating chat',
         keywords: ['linked', 'work', 'parent'],
         run: () => {
-          const parent = parentOf(
-            Object.values(registry.all()),
+          const parent = coordinatingChat(
+            runtime, registry,
             host.state.focusedSessionOwner.get(),
             host.state.focusedStoredSessionId.get()
           )
-          const session=host.state.focusedStoredSessionId.get(),owner=host.state.focusedSessionOwner.get()
-          const linked=runtime.parentFor(owner,session)
-          if(linked)void openThread(linked)
-          else if (parent) void openThread(parent)
+          if (parent) void openThread(parent)
           else warn('No unique coordinating chat for this thread.')
         },
       },

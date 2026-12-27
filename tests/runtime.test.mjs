@@ -118,6 +118,218 @@ test('a project review can install just its selected receiver, not every eligibl
   f.disposers.forEach(d=>d())
 })
 
+async function trustedLab(){
+  const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
+  f.fleet.sources.push({connectionId:'away',installId:'other',label:'Laptop',reachable:true})
+  const add=profile=>f.fleet.agents.push({connectionId:'away',connectionKind:'remote',connectionLabel:'Laptop',profile})
+  add('tester');add('skip')
+  await client.scan();client.select(2,false)
+  const entry=client.rows()[1]
+  await client.apply(client.revision(),undefined,[entry])
+  assert.equal(client.autoProfiles(entry.install)?.sha,f.rev)
+  return {...f,client,add,entry,installs:()=>f.calls.filter(c=>c.args.action==='install').map(c=>c.key)}
+}
+
+for(const outcome of ['ready','disabled','expired','revoked','missing'])test('first list delayed by gateway startup: '+outcome,async t=>{
+  const f=await trustedLab(),call=f.host.requestProfile,now=Date.now()
+  f.add('sound')
+  f.host.requestProfile=async(r,m,p)=>{
+    if(p.action==='list' && r.targetProfile==='sound')throw Error('profile still starting')
+    return call(r,m,p)
+  }
+  await f.client.scan();await f.client.scanIfChanged()
+  assert.equal(f.client.rows().find(r=>r.route.targetProfile==='sound').state,'unavailable')
+  assert.equal(f.installs().length,1)
+  f.host.requestProfile=call
+  if(outcome==='expired')t.mock.method(Date,'now',()=>now+180000)
+  if(outcome==='revoked')f.client.revokeAutoProfiles('other')
+  if(outcome==='disabled')f.plugins.set('other-sound',{...f.installed,status:'disabled'})
+  if(outcome==='missing'){
+    f.fleet.agents.pop();await f.client.scan();f.add('sound')
+  }
+  await f.client.scan();f.plugins.delete('other-sound');await f.client.scan()
+  assert.deepEqual(f.installs(),outcome==='ready'?['other-tester','other-sound']:['other-tester'])
+})
+
+test('an automatic install cannot overwrite another window’s uncertain manual write',async()=>{
+  const f=await trustedLab(),call=f.host.requestProfile
+  const other=createRuntime({...f.host,requestProfile:async(r,m,p)=>{
+    if(p.action==='install'){attempts++;throw Error('timeout')}
+    return call(r,m,p)
+  }},f.context,()=>{})
+  let attempts=0,inspections=0,marker
+  f.add('late')
+  f.host.requestProfile=async(r,m,p)=>{
+    if(r.targetProfile==='late'){
+      if(p.action==='inspect')inspections++
+      if(p.action==='install')attempts++
+      if(m==='profiles.list' && inspections===2 && !marker){
+        await other.scan()
+        const row=other.rows().find(x=>x.route.targetProfile==='late')
+        await other.apply(other.revision(),[row])
+        marker=structuredClone(f.context.storage.get('setup-pending-v1'))
+      }
+    }
+    return call(r,m,p)
+  }
+  await f.client.scan()
+  assert(marker?.[JSON.stringify(['other','late'])])
+  assert.equal(attempts,1)
+  assert.deepEqual(f.context.storage.get('setup-pending-v1'),marker)
+})
+
+test('one-time trusted device setup only covers new profiles on the exact approved release',async()=>{
+  const f=await trustedLab()
+  f.client.shareLabels(true)
+  f.add('new');f.add('disabled');f.plugins.set('other-disabled',{...f.installed,status:'disabled'})
+  f.fleet.sources.push({connectionId:'second',installId:'third',label:'Another',reachable:true})
+  f.fleet.agents.push({connectionId:'second',connectionKind:'remote',connectionLabel:'Another',profile:'fresh'})
+  await f.client.scanIfChanged()
+  assert.deepEqual(f.installs(),['other-tester','other-new'])
+  assert(!JSON.stringify(f.client.shared()).includes('new'))
+  f.plugins.delete('other-new');f.plugins.delete('other-disabled');await f.client.scan()
+  assert.deepEqual(f.installs(),['other-tester','other-new'],'never reinstall a removed plugin')
+  f.client.revokeAutoProfiles('other');f.add('later');await f.client.scan()
+  assert.equal(f.client.autoProfiles('other'),undefined);assert.equal(f.installs().length,2)
+})
+
+for(const [phase,title] of [
+  ['install','revoking while installing a replacement cancels its automatic setup grant'],
+  ['fingerprint','a second window can revoke while a replacement is being fingerprinted'],
+  ['first opt-in','a later turn-off cancels an opt-in even when already off'],
+  ['unchanged','renewal preserves previously observed profiles absent from the current roster'],
+])test(title,async t=>{
+  const f=await trustedLab(),call=f.host.requestProfile,sha='b'.repeat(40)
+  const other=createRuntime(f.host,f.context,()=>{})
+  if(phase==='first opt-in')other.revokeAutoProfiles('other')
+  f.client.settings.setSource(f.src)
+  f.host.requestProfile=async(r,m,p)=>{
+    const result=await call(r,m,p)
+    if(p.action==='inspect')result.sha=sha
+    if(p.action==='install'){
+      f.plugins.get('other-'+r.targetProfile).installed_sha=sha
+      if(phase==='install')f.client.revokeAutoProfiles('other')
+    }
+    return result
+  }
+  // A renewed grant must not forget a profile temporarily absent from its roster.
+  f.fleet.agents=f.fleet.agents.filter(a=>a.profile!=='tester')
+  f.add('next');await f.client.scan()
+  const entry=f.client.rows().find(r=>r.route.targetProfile==='next')
+  assert.equal(entry.review.sha,sha)
+  if(phase==='fingerprint' || phase==='first opt-in'){
+    const digest=crypto.subtle.digest.bind(crypto.subtle)
+    t.mock.method(crypto.subtle,'digest',async(...args)=>{
+      const result=await digest(...args)
+      other.revokeAutoProfiles('other')
+      return result
+    })
+  }
+  await f.client.apply(f.client.revision(),undefined,[entry])
+  assert.deepEqual(f.installs(),['other-tester','other-next'])
+  assert.equal(f.client.failed(),false)
+  assert.equal(other.autoProfiles('other')?.sha,phase==='unchanged'?sha:undefined)
+  if(phase==='unchanged'){
+    f.plugins.delete('other-tester');f.add('tester');await f.client.scan()
+    assert.deepEqual(f.installs(),['other-tester','other-next'])
+  }
+})
+
+test('a policy outage cannot turn a timed-out manual install into a fresh profile after restart',async t=>{
+  const f=await trustedLab(),call=f.host.requestProfile,now=Date.now()
+  let attempts=0
+  f.add('new')
+  f.host.requestProfile=async(r,m,p)=>{
+    if(r.connectionId==='base' && m.endsWith('.policy'))throw Error('offline')
+    if(p.action==='install'){attempts++;throw Error('timeout')}
+    return call(r,m,p)
+  }
+  await f.client.scan()
+  assert.equal(f.client.pendingPolicies(),1)
+  assert.equal(attempts,0)
+  const entry=f.client.rows().find(r=>r.route.targetProfile==='new')
+  await f.client.apply(f.client.revision(),[entry])
+  assert.equal(attempts,1)
+  assert.equal(f.client.rows().find(r=>r.route.targetProfile==='new').state,'unconfirmed')
+  f.disposers.splice(0).forEach(d=>d())
+  t.mock.method(Date,'now',()=>now+180000)
+  f.host.requestProfile=call
+  const client=createRuntime(f.host,f.context,()=>{})
+  f.add('fresh');await client.scan()
+  assert.equal(client.pendingPolicies(),0)
+  assert.deepEqual(f.installs(),['other-tester','other-fresh'])
+  assert.equal(client.rows().find(r=>r.route.targetProfile==='new').state,'install')
+})
+
+test('disabled, skipped and unattempted profiles seen during a policy outage stay manual',async()=>{
+  const f=await trustedLab(),call=f.host.requestProfile
+  f.host.requestProfile=async(r,m,p)=>{
+    if(r.connectionId==='base' && m.endsWith('.policy'))throw Error('offline')
+    return call(r,m,p)
+  }
+  f.add('disabled');f.add('skipped');f.add('waiting')
+  f.plugins.set('other-disabled',{...f.installed,status:'disabled'})
+  await f.client.scan()
+  assert.equal(f.client.pendingPolicies(),1)
+  f.client.select(f.client.rows().findIndex(r=>r.route.targetProfile==='skipped'),false)
+  f.plugins.delete('other-disabled');f.host.requestProfile=call
+  await f.client.scan()
+  assert.equal(f.client.pendingPolicies(),0)
+  assert.deepEqual(f.installs(),['other-tester'])
+  assert.ok(f.client.autoProfiles('other').known.includes('skipped'))
+})
+
+for(const timing of ['before','after'])test(`a manual attempt ${timing} another window opts in is not retried`,async t=>{
+  const f=fixture(),call=f.host.requestProfile
+  const first=createRuntime(f.host,f.context,()=>{}),second=createRuntime(f.host,f.context,()=>{})
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'tester'})
+  await first.scan()
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'later'})
+  await second.scan()
+  const optIn=()=>first.apply(first.revision(),undefined,[first.rows()[1]])
+  let tries=0
+  f.host.requestProfile=async(r,m,p)=>{
+    if(p.action!=='install' || r.targetProfile!=='later')return call(r,m,p)
+    tries++
+    if(timing==='before')throw Error('timeout')
+    return {ok:false}
+  }
+  if(timing==='after')await optIn()
+  await second.apply(second.revision(),[second.rows()[2]])
+  assert.equal(tries,1)
+  if(timing==='before'){
+    assert.equal(second.rows()[2].state,'unconfirmed')
+    await optIn()
+  }
+  assert.ok(first.autoProfiles('alpha'))
+  const later=Date.now()+180000
+  t.mock.method(Date,'now',()=>later)
+  await first.scan()
+  assert.equal(tries,1)
+})
+
+test('future setup does not follow a replacement, source change, policy change or unconfirmed write',async()=>{
+  for(const kind of ['source','replace','denied','ambiguous','failure','changed-capabilities','revoke']){
+    const f=await trustedLab(),old=f.host.requestProfile
+    if(kind==='source')f.client.settings.setSource('https://example.org/new.git')
+    if(kind==='replace')f.fleet.sources[1].installId='elsewhere'
+    if(kind==='denied')f.client.settings.exclude('other',true,'new')
+    if(kind==='ambiguous')f.add('new')
+    let tries=0,probes=0
+    f.host.requestProfile=async(r,m,p)=>{
+      if(r.profile==='new' && p.action==='inspect'){
+        if(kind==='changed-capabilities')return {...await old(r,m,p),capabilities:{declared:['new'],hash:'other'}}
+        if(kind==='revoke' && ++probes===2)f.client.revokeAutoProfiles('other')
+      }
+      if(r.profile==='new' && p.action==='install'){tries++;throw Error('uncertain')}
+      return old(r,m,p)
+    }
+    f.add('new');await f.client.scan();await f.client.scan()
+    assert.equal(tries,kind==='failure'?1:0,kind)
+    assert.deepEqual(f.installs(),['other-tester'])
+  }
+})
+
 test('new gateway, later profile, offline reconnect and disposal without automatic installs or duplicate approvals',async()=>{
   const f=fixture();let rev=0
   const client=createRuntime(f.host,f.context,()=>rev++)
@@ -377,7 +589,11 @@ function legacyWorker(inspect) {
   delete f.installed.installed_source;delete f.installed.installed_sha
   f.fleet.sources.push({connectionId:'away',installId:'other',label:'Laptop',reachable:true})
   f.fleet.agents.push({connectionId:'away',connectionKind:'remote',connectionLabel:'Laptop',profile:'tester'})
-  f.host.state={focusedSessionOwner:{get:()=>owner},focusedStoredSessionId:{get:()=> 'local-chat'}}
+  const listeners=new Set()
+  let sid='local-chat'
+  f.host.state={focusedSessionOwner:{get:()=>owner},focusedStoredSessionId:{get:()=>sid,
+    listen(fn){listeners.add(fn);return ()=>listeners.delete(fn)}}}
+  f.focus=id=>{sid=id;for(const listener of listeners)listener(id)}
   f.host.requestProfile=async (route,method,args)=>{
     if(args.action==='inspect')await inspect()
     const result=await call(route,method,args)
@@ -386,6 +602,133 @@ function legacyWorker(inspect) {
   }
   return {...f,owner,client:createRuntime(f.host,f.context,()=>{})}
 }
+
+const launchText='Use Linked Work to launch three separate parallel threads on my other device, Laptop, using the tester profile.\n1. System overview\n2. System health\n3. Software overview\nDo not perform these tasks locally.'
+async function launchFixture(mode='off') {
+  const f=legacyWorker(async()=>{}),call=f.host.requestProfile
+  f.mode=mode
+  f.host.requestProfile=async(route,method,args)=>{
+    if(method!=='config.get')return call(route,method,args)
+    assert.equal(route.connectionId,'base');assert.deepEqual(args,{profile:'default',key:'approvals.mode'})
+    if(f.mode==='error')throw Error('offline')
+    return {value:f.mode}
+  }
+  await f.client.scan()
+  f.parent={...f.client.rows().find(r=>r.install==='alpha'),stored:'local-chat'}
+  f.items=['overview','health','software'].map(task=>({machine:'Laptop',profile:'tester',task}))
+  f.send=async(text=launchText,extra={})=>{
+    const hint=await f.client.note({text,attachments:undefined,...extra},f.owner)
+    return hint?.text.match(/request_ref="([a-f0-9]{32})"/)?.[1]
+  }
+  return f
+}
+
+test('one explicit text batch can start once under the coordinating profile’s Off mode',async()=>{
+  const f=await launchFixture(),ref=await f.send()
+  assert.ok(ref)
+  const permit=f.client.claimLaunch(f.parent,ref,f.items)
+  assert.ok(permit);assert.equal(await permit.check(),true)
+  assert.equal(f.client.claimLaunch(f.parent,ref,f.items),null)
+  f.mode='manual';assert.equal(await permit.check(),false)
+})
+
+test('the three-thread read-only check can include negative safety constraints',async()=>{
+  const f=await launchFixture()
+  assert.ok(await f.send(launchText+'\nCheck installed software versions. Do not modify anything or install anything.'))
+  assert.ok(await f.send('Use Linked Work to ask Laptop’s tester to reply READY.'))
+  assert.ok(await f.send('Use Linked Work to ask Laptop using the tester profile to report uptime.'))
+  assert.ok(await f.send('Please use Linked Work to run a task on Laptop with the tester profile: report uptime.'))
+})
+
+test('manual, smart, missing or unreadable modes cannot supply a launch reference',async()=>{
+  const f=await launchFixture()
+  for(const mode of ['manual','smart','error',null,false,'OFF','auto']){
+    f.mode=mode;assert.equal(await f.send(),undefined)
+  }
+})
+
+test('regeneration, restored input and stale composer references always need review',async()=>{
+  const f=await launchFixture(),ref=await f.send()
+  const restored=await f.client.note({text:launchText},f.owner)
+  assert.doesNotMatch(restored.text,/request_ref=/)
+  assert.equal(f.client.claimLaunch(f.parent,ref,f.items),null)
+  const later=await f.send();assert.ok(later)
+  assert.equal(f.client.claimLaunch({...f.parent,stored:'local-other'},later,f.items),null)
+})
+
+test('profile setup cancels a pending automatic start, even after setup has finished',async()=>{
+  const f=await launchFixture(),ref=await f.send()
+  await f.client.apply()
+  assert.equal(f.client.claimLaunch(f.parent,ref,f.items),null)
+})
+
+test('a fresh draft can bind once, leaving and returning cannot revive a launch',async()=>{
+  const f=await launchFixture()
+  f.focus(null)
+  const first=await f.send();assert.ok(first)
+  f.focus('local-chat')
+  assert.ok(f.client.claimLaunch(f.parent,first,f.items))
+  const second=await f.send();assert.ok(second)
+  f.focus('local-elsewhere');f.focus('local-chat')
+  assert.equal(f.client.claimLaunch(f.parent,second,f.items),null)
+})
+
+test('an explicit launch does not wait on unrelated plugin inventory during cold start',async()=>{
+  const f=legacyWorker(async()=>{}),original=f.host.requestProfile,gate=Promise.withResolvers()
+  const agents=f.host.agents
+  let probes=0
+  f.host.agents=()=>{probes++;return agents()}
+  f.host.requestProfile=async(route,method,args)=>{
+    if(method==='config.get')return {value:'off'}
+    if(method==='plugins.manage')await gate.promise
+    return original(route,method,args)
+  }
+  const scan=f.client.scan()
+  let timer
+  try {
+    const request=f.client.note({text:launchText,attachments:[]},f.owner)
+    const result=await Promise.race([request,new Promise(resolve=>{timer=setTimeout(resolve,300)})])
+    assert.match(result?.text || '',/request_ref=/)
+    assert.equal(probes,1,'reuse the initial device lookup instead of a second cold probe')
+  } finally {clearTimeout(timer);gate.resolve();await scan}
+})
+
+test('never arm for ambiguous destinations, review requests, attachments or setup',async()=>{
+  const f=await launchFixture()
+  for(const text of ['Explain Linked Work.','Could you '+launchText,'Do not '+launchText,
+    launchText+' Wait for approval.',launchText+' Send the project.',launchText+' Install the plugin.',
+    launchText+' Show me the plan first.',launchText+' Do not start yet.',launchText+' Ask me first.',
+    launchText.replace('Laptop','Somewhere'),launchText.replace('tester','other')]){
+    assert.equal(await f.send(text),undefined,text)
+  }
+  assert.equal(await f.send(launchText,{attachments:[{}]}),undefined)
+  f.fleet.sources.push({connectionId:'duplicate',label:'Laptop',installId:'different',reachable:true})
+  await f.client.scan();assert.equal(await f.send(),undefined)
+})
+
+test('a different destination, missing profile, file request, override or extra job leaves the whole batch for review',async()=>{
+  const f=await launchFixture()
+  for(const mismatch of [{machine:'Studio'},{profile:'default'},{profile:undefined},{project:'current'},{model:'opus'},{reasoning:'high'},{provider:'hub'}]){
+    const ref=await f.send();assert.ok(ref)
+    assert.equal(f.client.claimLaunch(f.parent,ref,[...f.items.slice(1),{...f.items[0],...mismatch}]),null)
+    assert.equal(f.client.claimLaunch(f.parent,ref,f.items),null)
+  }
+  assert.equal(f.client.claimLaunch(f.parent,await f.send(),[...f.items,f.items[0]]),null)
+})
+
+test('a new message, replacement, lost focus, revoked policy or unloaded plugin cancels pending launches',async()=>{
+  for(const change of ['new','replace','focus','exclude','unload']){
+    const f=await launchFixture(),ref=await f.send()
+    assert.equal(f.client.claimLaunch(f.parent,'stale',f.items),null)
+    const permit=f.client.claimLaunch(f.parent,ref,f.items);assert.ok(permit)
+    if(change==='new')await f.send('Hello')
+    if(change==='replace')f.fleet.sources[1].installId='replaced'
+    if(change==='focus')f.host.state.focusedStoredSessionId.get=()=> 'local-other'
+    if(change==='exclude')f.client.settings.exclude('other',true)
+    if(change==='unload')f.disposers.forEach(d=>d())
+    assert.equal(await permit.check(),false,change)
+  }
+})
 
 test('the first request and text worker are ready before optional Git inspection finishes',async()=>{
   const gate=Promise.withResolvers(),started=Promise.withResolvers()

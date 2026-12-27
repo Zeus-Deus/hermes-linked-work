@@ -11,10 +11,11 @@ import { randomUUID } from 'node:crypto'
 import { catalog } from './catalog.mjs'
 
 const scenario=process.argv[2]
+const launchCase=['auto','auto-files','auto-deny','review'].includes(scenario)
 const activity=process.env.TEST_ACTIVITY
 assert(!activity || scenario==='travel','Optional Activity comparison belongs to the travel test')
 const {HERMES_CHECKOUT:stock,TEST_PYTHON:python,TEST_DISPLAY:display,TEST_OUTPUT:output,TMPDIR:tmp}=process.env
-assert(['travel','project','setup','approval','https','batch','offline','quick','picker'].includes(scenario))
+assert(['travel','project','setup','approval','https','batch','offline','quick','picker'].includes(scenario) || launchCase)
 assert(stock && python && output && tmp && display,'Provide an isolated test display and workspace')
 assert.equal(path.join(process.env.XDG_RUNTIME_DIR,process.env.WAYLAND_DISPLAY),display)
 assert(fs.statSync(display).isSocket())
@@ -82,19 +83,19 @@ function history(box){
     ['local-'+randomUUID().replaceAll('-',''),'Launch build','What is left before we can ship the Linux build?',
       'The trailer needs a final render, and the Linux package needs a clean smoke test. They can run in parallel.']])
 }
-function prepareProfile(box,sub='',ready=false){
+function prepareProfile(box,sub='',ready=false,mode='manual'){
   const home=box.hermesHome+sub
   // Synthetic profiles explicitly retain sessions. The default 3 GiB test
   // runtime should not offer to prune the transcript over the Apply button.
-  h.writeProviderHome(home,api.url,'sessions:\n  auto_prune: false\n','manual')
+  h.writeProviderHome(home,api.url,'sessions:\n  auto_prune: false\n',mode)
   if(scenario==='offline')copyPackage(home+'/plugins/hermes-linked-work')
   if(!ready)return
   copyPackage(home+'/plugins/hermes-linked-work',files.filter(n=>n.endsWith('.py') || n.startsWith('skills/') || n==='plugin.yaml'))
   seed(box,home,'models')
 }
 async function remote(label,tester=false){
-  const box=sandbox(label.toLowerCase()),enabled=['travel','batch'].includes(scenario) || (scenario==='picker' && label==='Laptop')
-  prepareProfile(box,'',enabled)
+  const box=sandbox(label.toLowerCase()),enabled=launchCase || ['travel','batch'].includes(scenario) || (scenario==='picker' && label==='Laptop')
+  prepareProfile(box,'',enabled,scenario.startsWith('auto') && label==='Laptop'?'off':'manual')
   if(tester)prepareProfile(box,'/profiles/tester',enabled)
   if(label==='Laptop')history(box)
   const backend=await startRemoteBackend(box);remotes.push(backend)
@@ -359,7 +360,13 @@ async function rosterCheck(){
 }
 async function setup(box,studio,revision){
   const enable=scenario==='https'?'Enable on 2 profiles':'Enable on 3 profiles'
-  await settings();await button(enable).waitFor({timeout:95000});await snap('setup')
+  await settings();await button(enable).waitFor({timeout:95000})
+  if(scenario==='https'){
+    const future=page.getByLabel('Auto-setup on Studio',{exact:true})
+    await future.waitFor();assert.equal(await future.getAttribute('aria-checked'),'false')
+    await future.click();assert.equal(await future.getAttribute('aria-checked'),'true')
+  }
+  await snap('setup')
   await button(enable).click()
   const region=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
   await region.getByText(/Ready/).nth(2).waitFor({timeout:190000})
@@ -368,11 +375,13 @@ async function setup(box,studio,revision){
   // Add a profile after setup without changing any existing profile.
   prepareProfile(studio.box,'/profiles/sound')
   await button('Check again',region).click()
-  await button('Enable on 1 profile',region).waitFor({timeout:95000})
-  await region.getByLabel('Select Studio · sound',{exact:true}).waitFor()
   const installed=studio.box.hermesHome+'/profiles/sound/plugins/hermes-linked-work/plugin.yaml'
-  assert(!fs.existsSync(installed));await snap('new-profile')
-  await button('Enable on 1 profile',region).click()
+  if(scenario!=='https'){
+    await button('Enable on 1 profile',region).waitFor({timeout:95000})
+    await region.getByLabel('Select Studio · sound',{exact:true}).waitFor()
+    assert(!fs.existsSync(installed));await snap('new-profile')
+    await button('Enable on 1 profile',region).click()
+  }else await button('Turn off auto-setup on Studio').waitFor()
   await region.getByText(/Ready/).nth(3).waitFor({timeout:130000});assert(fs.existsSync(installed))
   const share=page.getByLabel('Share device names',{exact:true})
   if(!await share.isVisible())await page.getByText('Advanced',{exact:true}).last().click()
@@ -402,6 +411,8 @@ async function setup(box,studio,revision){
     await button('Enable on 1 profile',list).waitFor()
     const manifest=path.join(consoleBox.box.hermesHome,'plugins/hermes-linked-work/plugin.yaml')
     assert(!fs.existsSync(manifest));await snap('new-gateway')
+    await button('Turn off auto-setup on Studio').click()
+    await button('Turn off auto-setup on Studio').waitFor({state:'hidden'})
     await button('Enable on 1 profile',list).click()
     await list.getByText(/Ready/).nth(4).waitFor({timeout:150000})
     verifyRevision(consoleBox.box.hermesHome,revision)
@@ -410,9 +421,69 @@ async function setup(box,studio,revision){
   }
   console.log('PASS batch setup, late profile, no implicit install, settings, workspace root and reset')
 }
+const footerChip=()=>page.getByRole('button',{name:/^Linked Work:/})
+async function checkFooter(tone){
+  const chip=footerChip(),popup=page.getByRole('dialog',{name:'Linked Work status'})
+  const expected=tone==='normal'?/^Linked Work: Ready$/:/^Linked Work: 2 profiles to review$/
+  await chip.waitFor({timeout:60000})
+  // The neutral icon is also used during discovery and errors can be amber.
+  // Wait for the settled profile summary, not just the first matching color.
+  let previous=''
+  for(let n=0;n<120;n++){
+    const label=await chip.getAttribute('aria-label')
+    if(label!==previous)console.log('Footer state',label)
+    previous=label
+    if(expected.test(label))break
+    await pause(1000)
+  }
+  assert.match(previous,expected)
+  assert.equal(await chip.getAttribute('data-tone'),tone)
+  // Use Desktop's own chip reorder control in the disposable profile. The
+  // plugin itself never changes a user's chosen footer layout.
+  const item=page.locator('[data-status-item="hermes-linked-work:footer"]')
+  const folder=page.locator('[data-status-item="workspace-cwd"]')
+  if(await folder.isVisible() && await item.getAttribute('tabindex')==='0'){
+    await item.focus();await page.keyboard.press('Space');await pause(250)
+    for(let i=0;i<3;i++){await page.keyboard.press('ArrowLeft');await pause(220)}
+    await page.keyboard.press('Space');await pause(400)
+    console.log('Before workspace:',(await chip.boundingBox()).x<(await folder.boundingBox()).x)
+  }
+  await page.emulateMedia({colorScheme:'dark'})
+  await declineIntro();await h.composer(page).click();await pause(400)
+  assert.equal(await button('Review profiles').count(),0)
+  assert((await chip.getAttribute('aria-label')).includes(tone==='normal'?'Ready':'to review'))
+  await snap('footer-'+tone)
+  const pos=await chip.boundingBox();console.log('Footer icon',tone,pos)
+  assert(pos.width<40 && pos.height<42)
+  await chip.hover();await popup.waitFor();await pause(400)
+  assert(await h.composer(page).evaluate(el=>el.contains(document.activeElement)),'Hover must not steal focus')
+  await page.screenshot({path:path.join(output,'hover-'+tone+'.png')})
+  await popup.hover();await pause(360);assert(await popup.isVisible())
+  await page.mouse.move(900,100);await popup.waitFor({state:'hidden',timeout:3000})
+  await chip.hover();await popup.waitFor();await chip.click();await page.mouse.move(900,100);await pause(450)
+  assert(await popup.isVisible(),'Click pins the open preview')
+  await page.keyboard.press('Escape');await popup.waitFor({state:'hidden',timeout:3000})
+  await chip.focus();await page.keyboard.press('Enter');await popup.waitFor()
+  await button('Open settings',popup).click()
+  await page.getByLabel('Enable Linked Work',{exact:true}).waitFor()
+  await page.getByText('Could not refresh the connected profiles.',{exact:false}).waitFor({state:'hidden',timeout:65000})
+  const profiles=page.getByRole('region',{name:'Linked Work setup'})
+  await profiles.getByText('Laptop · default',{exact:true}).waitFor()
+  for(const name of ['Studio · default','Studio · tester']){
+    const row=profiles.getByText(name,{exact:true}).locator('..')
+    await row.getByText(tone==='normal'?/^Ready/:/^Needs a package source/).waitFor()
+  }
+  await snap('settings-'+tone)
+  assert.equal(sequence().length,0)
+  await page.getByRole('button',{name:'Chats',exact:true}).first().click()
+  await page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Launch build',{exact:true}).first().click()
+  await h.composer(page).waitFor()
+  console.log('PASS footer hover, focus, pin, dismissal, settings and return',tone)
+}
 async function pickerFlow(first){
   const laptop=await remote('Laptop'),studio=await remote('Studio',true)
   await start(first,[laptop.connect('home'),studio.connect('home')])
+  await checkFooter('review')
   // Use real tool results, including the first chat's empty label list.
   const prompt='Use Linked Work to ask a connected profile to reply READY. Let me pick.'
   const task='Reply READY without using tools.'
@@ -439,6 +510,74 @@ async function pickerFlow(first){
   await page.getByText('Studio replied READY.',{exact:false}).first().waitFor()
   assert.deepEqual(sequence().slice(4),['worker','reply']);await snap('picker-result')
   console.log('PASS empty roster to real proposal, local picker, reviewed default profile and one return.')
+}
+async function launchFlow(first){
+  const laptop=await remote('Laptop'),studio=await remote('Studio',true)
+  await start(first,[laptop.connect('home'),studio.connect('home')])
+  if(scenario==='review')await checkFooter('normal')
+  const prompt='Use Linked Work to launch three separate parallel threads on my other device, Studio, using the default profile.\n\n1. System overview\n2. System health\n3. Software overview\n\nDo not modify anything or install anything. Do not perform these tasks locally.'
+  const tasks=['System overview','System health','Software overview'].map(title=>({
+    title,machine:'Studio',profile:'default',task:`Report ${title.toLowerCase()}.`}))
+  if(scenario==='auto-files')tasks[1].project='current'
+  const command=`python -c "print('PERMISSION_FIXTURE')"`
+  let batch,ref
+  provider.scriptPrompt('propose',prompt.split('\n')[0],[
+    {toolCalls:[{name:'tool_search',args:{queries:['linked_worker']}}]},
+    {get toolCalls(){
+      const content=provider.completions.at(-1).body.messages.filter(m=>m.role==='user').at(-1).content
+      const request=Array.isArray(content)?content.map(p=>p.text).join(''):content
+      ref=/request_ref="([a-f0-9]{32})"/.exec(request)?.[1]
+      console.log('Composer hint',request.includes('Desktop feature'),'request reference',!!ref)
+      return [{name:'tool_call',args:{calls:[{name:'linked_worker',arguments:{action:'propose',tasks,request_ref:ref}}]}}]
+    }},
+    {get text(){
+      const last=provider.completions.at(-1).body.messages.filter(m=>m.role==='tool').at(-1)
+      batch=/request-[a-f0-9]{32}/.exec(String(last.content))?.[0]
+      return [batch?`::linked-work{id="${batch}"}`:'Missing proposal.']
+    }}])
+  for(const [i,t] of tasks.entries()){
+    const report=t.title+' verified.'
+    const needsApproval=scenario==='auto-deny' && i===1
+    const steps=needsApproval?[{toolCalls:[{name:'terminal',args:{command}}]}]:[]
+    provider.scriptPrompt('check-'+i,t.task,[...steps,{text:[report]}])
+    provider.scriptPrompt('return-'+i,report,[{text:['Received result '+i+'.']}])
+  }
+  await h.send(page,prompt)
+  const startButton=btn('Start 3 threads')
+  await card().waitFor({timeout:95000})
+  assert(batch);assert.equal(!!ref,scenario.startsWith('auto'),'Only the Off mode should receive a fresh request reference')
+  if(scenario==='auto-files'){
+    await btn('Review files').waitFor({timeout:95000})
+    assert(await startButton.isDisabled());await snap('files-review')
+    assert.deepEqual(sequence(),['propose','propose','propose'])
+    console.log('PASS one project item blocks the entire automatic batch');return
+  }
+  if(scenario==='review'){
+    await startButton.waitFor();await snap('manual-review');assert.deepEqual(sequence(),['propose','propose','propose'])
+    await startButton.click()
+  }
+  if(scenario.startsWith('auto')){
+    await card().getByText(/of 3 threads complete/).or(startButton).first().waitFor({timeout:50000})
+    assert(!await startButton.isVisible(),'Off mode incorrectly requested manual Start')
+    if(scenario==='auto-deny'){
+      await btn('Deny').waitFor({timeout:85000})
+      assert.equal(await card().locator('pre').first().innerText(),command)
+      await snap('worker-approval');await btn('Deny').click()
+    }
+  }
+  await card().getByText('3 of 3 threads complete',{exact:true}).waitFor({timeout:125000})
+  for(const [i] of tasks.entries()){
+    await page.getByText('Received result '+i+'.',{exact:false}).first().waitFor()
+    const runs=provider.completions.filter(x=>x.marker==='check-'+i)
+    if(scenario==='auto-deny' && i===1){
+      assert.equal(runs.length,2)
+      assert.match(JSON.stringify(runs[1].body.messages.filter(m=>m.role==='tool')),/denied|deny|rejected/i)
+    }else assert.equal(runs.length,1)
+    assert.equal(sequence().filter(m=>m==='return-'+i).length,1)
+  }
+  assert.equal(await page.getByText(/request_ref=/).count(),0)
+  await snap('three-complete')
+  console.log('PASS',scenario,'three single submissions and returns; no remote permission changes')
 }
 async function batchFlow(first){
   const laptop=await remote('Laptop'),studio=await remote('Studio',true)
@@ -515,12 +654,7 @@ async function travel(first){
   // In-flight setup discovery must not destroy an unsubmitted review. Add a
   // profile while the user is deciding, then observe the refreshed selector.
   prepareProfile(studio.box,'/profiles/sound')
-  if(await button('Review profiles').isVisible()){
-    await button('Review profiles').click()
-    const setup=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
-    await button('Check again',setup).click()
-    await button('Hide').click()
-  }
+  assert.equal(await button('Review profiles').count(),0)
   await profile.locator('option[value="sound"]').waitFor({state:'attached',timeout:95000})
   assert.equal(await profile.inputValue(),'tester','Inventory refresh cleared the selected worker')
   await card().getByText(/astr.*900k.*high/i).first().waitFor()
@@ -554,7 +688,7 @@ async function travel(first){
   await card().getByText(/Turn 2/).first().waitFor();await card().getByText('Sent to coordinator',{exact:true}).waitFor()
   assert.equal(await card().getByText('Sent to coordinator',{exact:true}).count(),1);await snap('restored')
   if(activity){
-    await worker.click();await button('Back to Laptop').waitFor()
+    await worker.click();await footerChip().click();await button('Back to Laptop').waitFor();await footerChip().click()
     await snap('activity-worker')
   }else await card().getByText('Review archive',{exact:true}).first().click()
   await page.getByText('The checksum matches the release manifest.',{exact:true}).first().waitFor()
@@ -564,7 +698,7 @@ async function travel(first){
   const tail=provider.completions.at(-1).body.messages
   assert(tail.some(m=>JSON.stringify(m).includes('checksum matches the release manifest.')))
   assert(tail.some(m=>JSON.stringify(m).includes(brief)))
-  await button('Back to Laptop').click();await card().getByText(/Turn 2/).first().waitFor();await snap('back')
+  await footerChip().click();await button('Back to Laptop').click();await card().getByText(/Turn 2/).first().waitFor();await snap('back')
   if(activity){
     await button('Switch sidebar view',queue).click()
     await page.getByRole('menuitem',{name:'Chats',exact:true}).click()
@@ -590,7 +724,7 @@ async function firstRequest(id,task,project=false){
   const prompt=project?'Send Studio the current project. Have tester update the version file and return the change here.':
     'Have Studio run a permission check on its tester profile.'
   provider.scriptPrompt('probe',prompt,[{text:[`::linked-work{id="${id}" machine1="Studio" profile1="tester" ${project?'project1="current" ':''}title1="${project?'Update the version':'Check permissions'}" task1="${task}"}`]}])
-  await button('Review profiles').waitFor({timeout:135000})
+  assert.equal(await button('Review profiles').count(),0);await snap('clean-composer')
   await h.send(page,prompt);await card().waitFor({timeout:90000})
   const enable=button('Enable on 3 profiles');await enable.waitFor({timeout:75000});await snap('setup');await enable.click()
   await btn('Start thread').waitFor({timeout:185000});await snap('verified')
@@ -694,9 +828,12 @@ async function main(){
   fs.mkdirSync(runtime,{recursive:true,mode:0o700})
   const revision=staged()
   provider=await startScriptedProvider();api=await catalog(provider)
-  const first=sandbox('home');prepareProfile(first)
+  // Desktop can discover its own local gateway after the two remotes.
+  // Prepare that profile too, so only the two bare Studio profiles need review.
+  const first=sandbox('home');prepareProfile(first,'',scenario==='picker' || scenario==='review')
   if(scenario==='travel')return travel(first)
   if(scenario==='batch')return batchFlow(first)
+  if(launchCase)return launchFlow(first)
   if(scenario==='picker')return pickerFlow(first)
   if(scenario==='offline'){
     execFileSync(python,['-m','hermes_cli.main','plugins','enable','hermes-linked-work'],
