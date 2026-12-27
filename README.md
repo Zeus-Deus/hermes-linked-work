@@ -16,7 +16,7 @@ Try *Use Linked Work to ask Studio’s tester to reply READY.* Name your device 
 
 Text tasks need no setup on the worker. For files, approve the receiving profile in the chat when prompted. Keep Desktop connected for replies.
 
-**Sidebar:** [Activity 0.3+](https://github.com/Zeus-Deus/hermes-activity) groups linked threads automatically. Built-in Chats needs the [Desktop grouping branch](https://github.com/Zeus-Deus/hermes-agent/tree/feat/desktop-session-links) until it ships upstream. Without it, threads appear separately and work the same way.
+**Sidebar:** The latest [Activity plugin](https://github.com/Zeus-Deus/hermes-activity) groups linked threads automatically. Built-in Chats needs the [Desktop grouping branch](https://github.com/Zeus-Deus/hermes-agent/tree/feat/desktop-session-links) until it ships upstream. Without it, threads appear separately and work the same way.
 
 <details>
 <summary>Terminal install</summary>
