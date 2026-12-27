@@ -1,4 +1,8 @@
+import { clean } from './core.mjs'
+import { locate, sameRoute } from './setup.mjs'
+
 const storageKey = 'links-v1'
+export const localSession = s => clean(s,128) && /^local-[a-zA-Z0-9._-]+$/.test(s)
 
 export async function fingerprint(items) {
   const data = new TextEncoder().encode(JSON.stringify(items))
@@ -8,6 +12,41 @@ export async function fingerprint(items) {
 export const batchKey = (owner, stored, id) => JSON.stringify([owner.connectionId, owner.profile, stored, id])
 export const owns = (route, owner) =>
   !!owner && route.connectionId === owner.connectionId && route.profile === owner.profile
+
+// Presentation only. Rebind gateway receipts on a new Desktop by installation
+// and target profile. Manual receipts stay pinned to the original client route.
+export function sidebarLinks(jobs, local, targets, allows) {
+  const byChild = new Map()
+  function endpoint(installId, targetProfile, sessionId, pin) {
+    if (!localSession(sessionId) || !allows(installId,targetProfile)) return
+    const target = locate(targets,installId,targetProfile)
+    if (!target || (pin && !sameRoute(target,pin))) return
+    const {connectionId,profile} = target.route
+    return {connectionId,profile,targetProfile,installId,sessionId}
+  }
+  function add(parent,child) {
+    if (!parent || !child) return
+    const key = JSON.stringify(child), prior = byChild.get(key)
+    if (JSON.stringify(parent) === key || (prior && JSON.stringify(prior.parent) !== JSON.stringify(parent))) {
+      byChild.set(key,null)
+    } else if (!byChild.has(key)) byChild.set(key,{parent,child})
+  }
+  for (const job of jobs) {
+    if (job.offline || job.state === 'blocked' || job.origin?.install !== job.parent_install) continue
+    add(endpoint(job.parent_install,job.origin.route.targetProfile,job.parent),
+        endpoint(job.install,job.profile,job.stored))
+  }
+  for (const record of local) {
+    const parent = record?.parent
+    if (!parent?.route || !Array.isArray(record.jobs)) continue
+    for (const job of record.jobs) {
+      if (!job?.route || job.state !== 'accepted' || job.batch || job.relay) continue
+      add(endpoint(parent.install,parent.route.targetProfile,parent.stored,parent),
+          endpoint(job.install,job.route.targetProfile,job.stored,job))
+    }
+  }
+  return [...byChild.values()].filter(Boolean)
+}
 
 export function parentOf(entries, owner, stored) {
   const matches = entries.filter((entry) =>

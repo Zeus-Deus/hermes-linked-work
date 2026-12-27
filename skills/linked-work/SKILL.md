@@ -1,7 +1,7 @@
 ---
 name: linked-work
 description: Coordinate reviewed work on connected Hermes devices.
-version: 0.7.2
+version: 0.8.0
 author: Linked Work contributors
 platforms: [linux, macos, windows]
 metadata:

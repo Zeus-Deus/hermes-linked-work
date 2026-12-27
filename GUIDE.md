@@ -1,6 +1,6 @@
 # Linked Work · operator guide
 
-**0.7.2 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
+**0.8.0 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
 
 ## Install from GitHub
 

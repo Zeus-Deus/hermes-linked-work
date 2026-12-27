@@ -1,8 +1,9 @@
 import { createElement as h, useRef, useState, useEffect } from 'react'
+import * as SDK from '@hermes/plugin-sdk'
 import { host, TRANSCRIPT_DIRECTIVE_AREA, SESSION_ROW_AREAS, PALETTE_AREA, APPROVAL_RESPOND_TIMEOUT_MS, useQuery, Codicon, Button, AgentOrb, atom, useValue } from '@hermes/plugin-sdk'
 import { clean, plan, options, routeOf } from './core.mjs'
 import { verify, start, respond, status, draft, preview } from './dispatch.mjs'
-import { batchKey, parentOf, owns, book, fingerprint } from './links.mjs'
+import { batchKey, parentOf, owns, book, fingerprint, sidebarLinks } from './links.mjs'
 import { control, handoff, inspectBatch, managedStatus } from './auto.mjs'
 import { membership, connected, modeFor, prepareRelay } from './relay.mjs'
 import { runRelay } from './settings.mjs'
@@ -295,18 +296,54 @@ function Mark({ registry, runtime, sessionId }) {
   return h('span', { title: 'Linked thread', style: { color: accent, display: 'inline-flex' } }, icon('link'))
 }
 
+// Both sidebars consume the same window-local projection. Neither needs to
+// poll a gateway, see a task, or write to a user's folders to group chats.
+function registerSidebar(ctx, runtime, registry) {
+  const links = atom([])
+  const key = [id,'session-links','v1']
+  const cache = SDK.queryClient
+  if (SDK.SESSION_LINKS_AREA) {
+    ctx.register({id:'session-links',area:SDK.SESSION_LINKS_AREA,data:{links}})
+  } else {
+    ctx.register({id:'mark',area:SESSION_ROW_AREAS.trailing,
+      data:{render:props=>h(Mark,{...props,registry,runtime})}})
+  }
+  // Activity may mount long after the last result and cache eviction.
+  const off = cache?.getQueryCache().subscribe(({type,query})=>{
+    if (type==='observerAdded' && query.state.data===undefined &&
+        query.queryKey.length===key.length && key.every((part,i)=>part===query.queryKey[i])) {
+      cache.setQueryData(key,links.get())
+    }
+  })
+  function publish() {
+    const next = runtime.active() && runtime.settings.enabled() && !runtime.failed()
+      ? sidebarLinks(runtime.links(), Object.values(registry.all()), targetsOf(runtime.fleet()), runtime.settings.allows)
+      : []
+    if (JSON.stringify(links.get()) === JSON.stringify(next)) return
+    links.set(next)
+    cache?.setQueryData(key,next)
+  }
+  const unsubscribe = signal.subscribe(publish)
+  ctx.onDispose(()=>{
+    unsubscribe(); off?.()
+    links.set([])
+    cache?.setQueryData(key,[])
+  })
+}
+
 const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-linked-work%3Adevices')
 
 export default {
   id,
   name: 'Linked Work',
-  version: '0.7.2',
+  version: '0.8.0',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
     runtime.start()
     const registry = book(ctx.storage)
     registry.links = membership(ctx.storage)
+    registerSidebar(ctx,runtime,registry)
     registry.relay = runRelay(ctx, registry, registry.links, refresh, runtime)
     ctx.register({id:'setup',area:COMPOSER_AREAS.top,render:()=>h(SetupNotice,{runtime})})
     ctx.register({id:'guide',area:COMPOSER_AREAS.middleware,
@@ -335,11 +372,6 @@ export default {
           else warn('No unique coordinating chat for this thread.')
         },
       },
-    })
-    ctx.register({
-      id: 'mark',
-      area: SESSION_ROW_AREAS.trailing,
-      data: { render: (props) => h(Mark, { ...props, registry, runtime }) },
     })
     ctx.register({
       id: 'plan',

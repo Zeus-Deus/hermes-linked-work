@@ -1,7 +1,7 @@
 // The originating profile owns job state. A worker retains independent proof of the
 // operator's review, so a new Desktop can take over without copying connection secrets.
 import { clean } from './core.mjs'
-import { fingerprint } from './links.mjs'
+import { fingerprint, localSession } from './links.mjs'
 import { verify } from './dispatch.mjs'
 import { checkWorker } from './relay.mjs'
 import { targetsOf, locate, sameRoute, capability, boundedMap, pluginRequest, packageName } from './setup.mjs'
@@ -10,7 +10,6 @@ import { launchOptions, checkPick, fetchModels } from './models.mjs'
 function insist(ok, message='The linked thread no longer matches the review.') {
   if (!ok) throw Error(message)
 }
-const localSession = s => clean(s,128) && /^local-[a-zA-Z0-9._-]+$/.test(s)
 const activeStates = ['sending','running','stopping','collecting']
 const ownerOf = (parent,job) => job.parent_install===parent.install && job.parent===parent.stored &&
   localSession(job.parent) && job.protocol===2 && clean(job.key,128) && /^[a-zA-Z0-9_.-]+$/.test(job.key)

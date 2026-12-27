@@ -1,5 +1,5 @@
 name: hermes-linked-work
-version: 0.7.2
+version: 0.8.0
 description: Coordinate linked threads on trusted Hermes gateways.
 provides_tools:
   - linked_worker

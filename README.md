@@ -10,11 +10,13 @@ Ask another Hermes profile to take a task, even on a different computer. Follow 
 
 ## Install
 
-In Hermes Desktop, open **Manage plugins → Install from Git** (+), paste `Zeus-Deus/hermes-linked-work` and click **Install**. That turns on both the plugin and its Desktop UI.
+**Recommended:** In Hermes Desktop, open **Manage plugins → Install from Git** (+), paste `Zeus-Deus/hermes-linked-work` and click **Install**. This enables both the agent and the chat cards. No restart needed.
 
 Try *Use Linked Work to ask Studio’s tester to reply READY.* Name your device and profile or pick them in the review card, then click **Start thread**.
 
 Text tasks need no setup on the worker. For files, approve the receiving profile in the chat when prompted. Keep Desktop connected for replies.
+
+**Sidebar:** [Activity 0.3+](https://github.com/Zeus-Deus/hermes-activity) groups linked threads automatically. Built-in Chats needs the [Desktop grouping branch](https://github.com/Zeus-Deus/hermes-agent/tree/feat/desktop-session-links) until it ships upstream. Without it, threads appear separately and work the same way.
 
 <details>
 <summary>Terminal install</summary>
@@ -23,9 +25,15 @@ Text tasks need no setup on the worker. For files, approve the receiving profile
 hermes plugins install Zeus-Deus/hermes-linked-work --enable
 ```
 
-The CLI enables the current profile only. Turn on **Linked Work** once under **Manage plugins → Installed**. No reinstall needed.
+`--enable` turns on the agent for the current profile. Follow the steps below to enable chat cards.
 
 </details>
+
+**Installed from the terminal or seeing `::linked-work{…}` instead of a card?**
+
+1. If Desktop was open during the install or update, press **Ctrl+K** (**Cmd+K** on Mac) → **Reload desktop plugins**.
+2. In **Hermes Market → Plugins → Installed**, turn on **Linked Work** (with spaces), even if `hermes-linked-work` already says **On**.
+3. Return to the same chat. Look for **Start thread** instead of resending the request.
 
 ## Uninstall
 
@@ -35,4 +43,4 @@ hermes plugins remove hermes-linked-work
 
 This removes the plugin from the current profile, not other profiles or saved work.
 
-[Setup, file sharing and recovery](GUIDE.md) · 0.7.2 preview · Screenshots from Linux with demo profiles and scripted replies.
+[Setup, file sharing and recovery](GUIDE.md) · 0.8.0 preview · Screenshots from Linux with demo profiles and scripted replies.

@@ -82,7 +82,9 @@ function choose(list, profile) {
   return profile ? list.find((r) => r.targetProfile === profile) : list.length === 1 ? list[0] : undefined
 }
 
+
 const storageKey = 'links-v1'
+const localSession = s => clean(s,128) && /^local-[a-zA-Z0-9._-]+$/.test(s)
 
 async function fingerprint(items) {
   const data = new TextEncoder().encode(JSON.stringify(items))
@@ -92,6 +94,41 @@ async function fingerprint(items) {
 const batchKey = (owner, stored, id) => JSON.stringify([owner.connectionId, owner.profile, stored, id])
 const owns = (route, owner) =>
   !!owner && route.connectionId === owner.connectionId && route.profile === owner.profile
+
+// Presentation only. Rebind gateway receipts on a new Desktop by installation
+// and target profile. Manual receipts stay pinned to the original client route.
+function sidebarLinks(jobs, local, targets, allows) {
+  const byChild = new Map()
+  function endpoint(installId, targetProfile, sessionId, pin) {
+    if (!localSession(sessionId) || !allows(installId,targetProfile)) return
+    const target = locate(targets,installId,targetProfile)
+    if (!target || (pin && !sameRoute(target,pin))) return
+    const {connectionId,profile} = target.route
+    return {connectionId,profile,targetProfile,installId,sessionId}
+  }
+  function add(parent,child) {
+    if (!parent || !child) return
+    const key = JSON.stringify(child), prior = byChild.get(key)
+    if (JSON.stringify(parent) === key || (prior && JSON.stringify(prior.parent) !== JSON.stringify(parent))) {
+      byChild.set(key,null)
+    } else if (!byChild.has(key)) byChild.set(key,{parent,child})
+  }
+  for (const job of jobs) {
+    if (job.offline || job.state === 'blocked' || job.origin?.install !== job.parent_install) continue
+    add(endpoint(job.parent_install,job.origin.route.targetProfile,job.parent),
+        endpoint(job.install,job.profile,job.stored))
+  }
+  for (const record of local) {
+    const parent = record?.parent
+    if (!parent?.route || !Array.isArray(record.jobs)) continue
+    for (const job of record.jobs) {
+      if (!job?.route || job.state !== 'accepted' || job.batch || job.relay) continue
+      add(endpoint(parent.install,parent.route.targetProfile,parent.stored,parent),
+          endpoint(job.install,job.route.targetProfile,job.stored,job))
+    }
+  }
+  return [...byChild.values()].filter(Boolean)
+}
 
 function parentOf(entries, owner, stored) {
   const matches = entries.filter((entry) =>
@@ -606,7 +643,7 @@ function runRelay(ctx, registry, links, changed, runtime) {
 
 
 const packageName = 'hermes-linked-work'
-const packageVersion = '0.7.2'
+const packageVersion = '0.8.0'
 const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -1035,7 +1072,6 @@ function routeLabel(pick) {
 function insist(ok, message='The linked thread no longer matches the review.') {
   if (!ok) throw Error(message)
 }
-const localSession = s => clean(s,128) && /^local-[a-zA-Z0-9._-]+$/.test(s)
 const activeStates = ['sending','running','stopping','collecting']
 const ownerOf = (parent,job) => job.parent_install===parent.install && job.parent===parent.stored &&
   localSession(job.parent) && job.protocol===2 && clean(job.key,128) && /^[a-zA-Z0-9_.-]+$/.test(job.key)
@@ -2053,6 +2089,7 @@ function diffLines(text){
 }
 
 import { createElement as h, useRef, useState, useEffect } from 'react'
+import * as SDK from '@hermes/plugin-sdk'
 import { host, TRANSCRIPT_DIRECTIVE_AREA, SESSION_ROW_AREAS, PALETTE_AREA, APPROVAL_RESPOND_TIMEOUT_MS, useQuery, Codicon, Button, AgentOrb, atom, useValue } from '@hermes/plugin-sdk'
 
 const border = '1px solid var(--ui-stroke-secondary)'
@@ -2342,18 +2379,54 @@ function Mark({ registry, runtime, sessionId }) {
   return h('span', { title: 'Linked thread', style: { color: accent, display: 'inline-flex' } }, icon('link'))
 }
 
+// Both sidebars consume the same window-local projection. Neither needs to
+// poll a gateway, see a task, or write to a user's folders to group chats.
+function registerSidebar(ctx, runtime, registry) {
+  const links = atom([])
+  const key = [id,'session-links','v1']
+  const cache = SDK.queryClient
+  if (SDK.SESSION_LINKS_AREA) {
+    ctx.register({id:'session-links',area:SDK.SESSION_LINKS_AREA,data:{links}})
+  } else {
+    ctx.register({id:'mark',area:SESSION_ROW_AREAS.trailing,
+      data:{render:props=>h(Mark,{...props,registry,runtime})}})
+  }
+  // Activity may mount long after the last result and cache eviction.
+  const off = cache?.getQueryCache().subscribe(({type,query})=>{
+    if (type==='observerAdded' && query.state.data===undefined &&
+        query.queryKey.length===key.length && key.every((part,i)=>part===query.queryKey[i])) {
+      cache.setQueryData(key,links.get())
+    }
+  })
+  function publish() {
+    const next = runtime.active() && runtime.settings.enabled() && !runtime.failed()
+      ? sidebarLinks(runtime.links(), Object.values(registry.all()), targetsOf(runtime.fleet()), runtime.settings.allows)
+      : []
+    if (JSON.stringify(links.get()) === JSON.stringify(next)) return
+    links.set(next)
+    cache?.setQueryData(key,next)
+  }
+  const unsubscribe = signal.subscribe(publish)
+  ctx.onDispose(()=>{
+    unsubscribe(); off?.()
+    links.set([])
+    cache?.setQueryData(key,[])
+  })
+}
+
 const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-linked-work%3Adevices')
 
 export default {
   id,
   name: 'Linked Work',
-  version: '0.7.2',
+  version: '0.8.0',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
     runtime.start()
     const registry = book(ctx.storage)
     registry.links = membership(ctx.storage)
+    registerSidebar(ctx,runtime,registry)
     registry.relay = runRelay(ctx, registry, registry.links, refresh, runtime)
     ctx.register({id:'setup',area:COMPOSER_AREAS.top,render:()=>h(SetupNotice,{runtime})})
     ctx.register({id:'guide',area:COMPOSER_AREAS.middleware,
@@ -2382,11 +2455,6 @@ export default {
           else warn('No unique coordinating chat for this thread.')
         },
       },
-    })
-    ctx.register({
-      id: 'mark',
-      area: SESSION_ROW_AREAS.trailing,
-      data: { render: (props) => h(Mark, { ...props, registry, runtime }) },
     })
     ctx.register({
       id: 'plan',

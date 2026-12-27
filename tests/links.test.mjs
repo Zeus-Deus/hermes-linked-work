@@ -39,3 +39,38 @@ test('seal a local request before sending, never save a task, never run it twice
   assert.equal(links.book(storage).all()[key].jobs[0].stored, 'worker')
   assert.equal(links.book({ get: () => ({}), set: () => false }).reserve(key, parent), false)
 })
+
+const laptop = {install:'A',route:{...origin,targetProfile:'main',mode:'local'}}
+const studio = {install:'B',route:{...job.route,targetProfile:'tester',mode:'remote'}}
+const complete = {origin:laptop,parent_install:'A',parent:'local-first',install:'B',profile:'tester',
+  stored:'local-check',state:'delivered',title:'Private title',result:{files:['draft.md']}}
+const pair = {parent:{connectionId:'west',profile:'owner',targetProfile:'main',installId:'A',sessionId:'local-first'},
+  child:{connectionId:'east',profile:'render',targetProfile:'tester',installId:'B',sessionId:'local-check'}}
+const show = (rows,targets=[laptop,studio],allows=()=>true,local=[]) =>
+  links.sidebarLinks(rows,local,targets,allows)
+
+test('sidebar projects only scoped IDs, including completed jobs, not user content or duplicate turns',()=>{
+  assert.equal(typeof links.sidebarLinks,'function','missing sidebar projection')
+  assert.deepEqual(show([complete,{...complete,turn:2}]),[pair])
+  const second={...complete,stored:'local-two',state:'running'}
+  assert.deepEqual(show([complete,second]),[pair,{...pair,child:{...pair.child,sessionId:second.stored}}])
+  const renamed={...studio,route:{...studio.route,connectionId:'other',profile:'new'}}
+  assert.deepEqual(show([complete],[laptop,renamed]),[{...pair,child:{...pair.child,connectionId:'other',profile:'new'}}])
+})
+
+test('unknown, revoked, self, offline or ambiguous ownership never claims a row',()=>{
+  for(const patch of [{parent_install:'B'},{stored:undefined},{stored:'not a session'},{offline:true},{state:'blocked'},
+    {profile:'render'},{install:'A',profile:'main',stored:complete.parent}])assert.deepEqual(show([{...complete,...patch}]),[])
+  assert.deepEqual(show([complete, {...complete,parent:'local-other'}]),[])
+  assert.deepEqual(show([complete],[laptop,studio,studio]),[])
+  assert.deepEqual(show([complete],[laptop,{...studio,install:'replacement'}]),[])
+  for(const deny of ['A','B'])assert.deepEqual(show([complete],undefined,i=>i!==deny),[])
+})
+
+test('manual receipts are pinned to their original route and need an accepted launch',()=>{
+  const local={parent:{...laptop,stored:complete.parent},jobs:[{...studio,stored:complete.stored,state:'accepted'}]}
+  assert.deepEqual(show([],undefined,undefined,[local]),[pair])
+  assert.deepEqual(show([],[laptop,{...studio,route:{...studio.route,connectionId:'other'}}],undefined,[local]),[])
+  local.jobs[0].state='unknown'
+  assert.deepEqual(show([],undefined,undefined,[local]),[])
+})
