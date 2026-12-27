@@ -37,6 +37,23 @@ test('an ambiguous machine, alias collision or unreachable target cannot fall th
     []
   )
 })
+test('an unnamed device is a picker, not an implicit choice of the only connected device',()=>{
+  const [offer]=core.plan({id:'pick',profile1:'default',task1:'Reply READY.'})
+  assert.equal(offer.machine,undefined)
+  assert.deepEqual(core.options(available([agent]),offer),[])
+  assert.equal(core.plan({id:'pick',machine1:' ',task1:'Reply READY.'}),null)
+})
+
+test('match a user-supplied host against a unique account label without guessing across accounts',()=>{
+  const login={...agent,connectionLabel:'operator@studio'}
+  assert.equal(find([login],'artist')[0]?.connectionId,'west')
+  assert.equal(core.options(available([agent]),{machine:'operator@Studio'})[0]?.connectionId,'west')
+  assert.deepEqual(find([login,{...login,connectionId:'east',connectionLabel:'other@studio'}]),[])
+  assert.deepEqual(core.options(available([login]),{machine:'other@studio'}),[])
+  assert.deepEqual(find([{...login,connectionLabel:'https://operator@studio'}]),[])
+  assert.deepEqual(find([{...login,connectionLabel:'studio-backup'}]),[])
+})
+
 test('a stale choice never silently becomes the last available profile', () => {
   const two = find([agent, { ...agent, profile: 'default', targetProfile: 'default' }])
   assert.equal(core.choose(two), undefined)

@@ -28,11 +28,11 @@ export function normalizeItems(input, briefLimit=32000) {
   const limits={machine:120,profile:120,title:72,task:briefLimit,provider:160,model:320,upstream:120,reasoning:30,context:20,project:10}
   const items=[]
   for (const item of input) {
-    if (!item || typeof item!=='object' || !clean(item.machine) || !clean(item.task,briefLimit)) return null
+    if (!item || typeof item!=='object' || !clean(item.task,briefLimit)) return null
     if (Object.entries(item).some(([k,v])=>!Object.hasOwn(limits,k) || !clean(v,limits[k]))) return null
     if (item.context && !['standard','extended'].includes(item.context)) return null
     if (item.project && !['current','none'].includes(item.project)) return null
-    items.push({...item,machine:item.machine.trim(),title:item.title || Array.from(item.task).slice(0,60).join('')})
+    items.push({...item,...(item.machine?{machine:item.machine.trim()}:{}),title:item.title || Array.from(item.task).slice(0,60).join('')})
   }
   return items
 }
@@ -46,9 +46,19 @@ export function routeOf(a) {
   }
 }
 
+// Match only display labels, never parse connection URLs or look up hosts.
+function accountHost(label) {
+  return /^[a-z0-9._-]+@([a-z0-9_-]+)$/i.exec(label)?.[1]
+}
+
 export function options(fleet, item) {
-  const match = (label) =>
-    typeof label === 'string' && label.trim().toLowerCase() === item.machine.toLowerCase()
+  if (!item.machine) return []
+  const name=item.machine.trim().toLowerCase()
+  const match = label=>{
+    if(!clean(label,160))return false
+    const text=label.trim().toLowerCase()
+    return text===name || accountHost(text)===name || accountHost(name)===text
+  }
   const agents = fleet.agents.filter((a) => match(a.connectionLabel))
   const devices = new Set(
     [...agents, ...fleet.sources.filter((s) => match(s.label))].map((a) => a.connectionId)
@@ -56,7 +66,8 @@ export function options(fleet, item) {
   if (devices.size !== 1) return []
   const [id] = devices
   if (!id || !fleet.sources.some((s) => s.connectionId === id && s.reachable === true)) return []
-  const list = agents.filter((a) => a.reachable !== false && clean(a.profile)).map(routeOf)
+  const list = fleet.agents.filter((a) => a.connectionId===id && (!a.connectionLabel || match(a.connectionLabel)) &&
+    a.reachable !== false && clean(a.profile)).map(routeOf)
   return list.filter(
     (r) =>
       clean(r.targetProfile) &&

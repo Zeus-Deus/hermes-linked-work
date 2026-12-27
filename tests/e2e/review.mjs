@@ -146,6 +146,19 @@ try {
  assert(button().disabled)
  assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
  console.log('Verified review recovery, failed catalog, replacement installs, changed task and no submissions.')
+ // No model-visible roster is needed to pick a connected profile locally.
+ for(const attrs of [{},{machine1:'Unknown'},{machine1:'Studio',profile1:'unknown'}]){
+   screen.rerender(mount({id:'select',title1:'Choose destination',task1:'Reply READY.',...attrs}))
+   const picker=await screen.findByLabelText('Device and profile · Choose destination')
+   assert.equal(picker.value,'');assert(button().disabled)
+   const option=[...picker.options].find(o=>o.textContent==='Studio · default')
+   assert(option && !option.disabled)
+   fireEvent.change(picker,{target:{value:option.value}})
+   await waitFor(()=>assert(!button().disabled))
+   assert.equal(picker.selectedOptions[0].textContent,'Studio · default')
+ }
+ assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
+ console.log('PASS missing or unmatched destination opens a local picker, never launches.')
  // A text-only worker can start immediately. File setup must never select
  // unrelated siblings merely because they are connected to the same gateway.
  emptyWorkers=true;fleet.sources[1].installId='bare'

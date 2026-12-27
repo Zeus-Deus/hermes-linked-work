@@ -6,6 +6,7 @@ import { batchKey, parentOf, owns, book, fingerprint } from './links.mjs'
 import { control, handoff, inspectBatch, managedStatus } from './auto.mjs'
 import { membership, connected, modeFor, prepareRelay } from './relay.mjs'
 import { runRelay } from './settings.mjs'
+import { locate, targetsOf } from './setup.mjs'
 
 const border = '1px solid var(--ui-stroke-secondary)'
 const muted = 'var(--ui-text-secondary)'
@@ -235,7 +236,7 @@ function Managed({ registry, record, items, keyId }) {
       item: items[i], parent, managed: query.isError ? { state: 'unavailable' } : row })))
 }
 
-function Card({ registry, items, sid, name }) {
+function Card({ registry, items, sid, name, runtime }) {
   const digest = useQuery({
     queryKey: [id, 'digest', sid, name, items],
     queryFn: () => fingerprint(items),
@@ -262,9 +263,10 @@ function Card({ registry, items, sid, name }) {
                 'div',
                 null,
                 header('Linked work', `${count} thread${count === 1 ? '' : 's'}`),
-                ...record.jobs.map((job, i) =>
-                  h(Worker, { key: i, job, item: items[i], parent: record.parent })
-                )
+                ...record.jobs.map((job, i) => {
+                  const target=locate(targetsOf(runtime.fleet()),job.install,job.route.targetProfile)
+                  return h(Worker, { key: i, job, item:{...items[i],machine:target?.label || 'Offline'}, parent: record.parent })
+                })
               )
   return h(
     'section',
@@ -298,7 +300,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.7.1',
+  version: '0.7.2',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)

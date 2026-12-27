@@ -130,7 +130,7 @@ export function createRuntime(host,context,changed,files) {
     const explicit=/\blinked work\b/i.test(text) || /\b(?:delegate|assign|parallelize|distribute|offload|send|run|use|have|start)\b/i.test(text) &&
       (/\b(?:devices|machines|gateways)\b/i.test(text) || rows.some(r=>r.label?.length>2 && text.toLowerCase().includes(r.label.toLowerCase())))
     if(!explicit)return draft
-    const help='[Linked Work · Desktop feature. Only for explicit cross-device requests: use linked_worker propose if available; show the returned directive alone. If this chat predates the plugin, a standalone ::linked-work{id="unique-id" machine1="device label" title1="title" task1="short safe brief"} offers a review only. Use fresh IDs, consecutive numbers; optional profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Wait for the user to start it.]'
+    const help='[Linked Work · Desktop feature. For explicit assignments call linked_worker propose directly, without listing devices. Use the supplied device and profile even if unlisted. Omit unknown names for the Desktop picker; do not ask for a label. Show the returned directive alone. Without the tool, offer ::linked-work{id="unique-id" title1="title" task1="short safe brief"} for review. Use fresh IDs, consecutive numbers; optional machine1, profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Wait for the user to start it.]'
     return {...draft,userText:text,text:text+'\n\n'+help}
   }
   function parentFor(owner,sid) {

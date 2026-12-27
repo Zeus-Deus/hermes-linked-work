@@ -14,7 +14,7 @@ const scenario=process.argv[2]
 const activity=process.env.TEST_ACTIVITY
 assert(!activity || scenario==='travel','Optional Activity comparison belongs to the travel test')
 const {HERMES_CHECKOUT:stock,TEST_PYTHON:python,TEST_DISPLAY:display,TEST_OUTPUT:output,TMPDIR:tmp}=process.env
-assert(['travel','project','setup','approval','https','batch','offline','quick'].includes(scenario))
+assert(['travel','project','setup','approval','https','batch','offline','quick','picker'].includes(scenario))
 assert(stock && python && output && tmp && display,'Provide an isolated test display and workspace')
 assert.equal(path.join(process.env.XDG_RUNTIME_DIR,process.env.WAYLAND_DISPLAY),display)
 assert(fs.statSync(display).isSocket())
@@ -93,7 +93,7 @@ function prepareProfile(box,sub='',ready=false){
   seed(box,home,'models')
 }
 async function remote(label,tester=false){
-  const box=sandbox(label.toLowerCase()),enabled=['travel','batch'].includes(scenario)
+  const box=sandbox(label.toLowerCase()),enabled=['travel','batch'].includes(scenario) || (scenario==='picker' && label==='Laptop')
   prepareProfile(box,'',enabled)
   if(tester)prepareProfile(box,'/profiles/tester',enabled)
   if(label==='Laptop')history(box)
@@ -410,6 +410,36 @@ async function setup(box,studio,revision){
   }
   console.log('PASS batch setup, late profile, no implicit install, settings, workspace root and reset')
 }
+async function pickerFlow(first){
+  const laptop=await remote('Laptop'),studio=await remote('Studio',true)
+  await start(first,[laptop.connect('home'),studio.connect('home')])
+  // Use real tool results, including the first chat's empty label list.
+  const prompt='Use Linked Work to ask a connected profile to reply READY. Let me pick.'
+  const task='Reply READY without using tools.'
+  const tool=args=>({toolCalls:[{name:'tool_call',args:{calls:[{name:'linked_worker',arguments:args}]}}]})
+  const lastResult=()=>String(provider.completions.at(-1).body.messages.filter(m=>m.role==='tool').at(-1)?.content)
+  let roster,batch
+  provider.scriptPrompt('choose',prompt,[
+    {toolCalls:[{name:'tool_search',args:{queries:['linked_worker']}}]},tool({action:'devices'}),
+    {get toolCalls(){roster=lastResult();return tool({action:'propose',tasks:[{title:'Check connection',task}]}).toolCalls}},
+    {get text(){batch=/request-[a-f0-9]{32}/.exec(lastResult())?.[0];return [batch?`::linked-work{id="${batch}"}`:'Missing proposal.']}}])
+  provider.scriptPrompt('worker',task,[{text:['READY']}])
+  provider.scriptPrompt('reply','READY',[{text:['Studio replied READY.']}])
+  await h.send(page,prompt)
+  const picker=page.getByLabel('Device and profile · Check connection',{exact:true})
+  await picker.waitFor({timeout:90000});assert(batch)
+  assert(roster.includes('picker') && !/Studio|tester|Laptop|connectionId|installId/.test(roster))
+  assert.equal(await picker.inputValue(),'');assert(await btn('Start thread').isDisabled())
+  await snap('choose-profile')
+  await picker.selectOption({label:'Studio · default'})
+  await card().getByText(/Worker only/).waitFor()
+  assert.deepEqual(sequence(),['choose','choose','choose','choose'])
+  await snap('selected-profile');await btn('Start thread').click()
+  await card().getByText('Sent to coordinator',{exact:true}).waitFor({timeout:130000})
+  await page.getByText('Studio replied READY.',{exact:false}).first().waitFor()
+  assert.deepEqual(sequence().slice(4),['worker','reply']);await snap('picker-result')
+  console.log('PASS empty roster to real proposal, local picker, reviewed default profile and one return.')
+}
 async function batchFlow(first){
   const laptop=await remote('Laptop'),studio=await remote('Studio',true)
   await start(first,[laptop.connect('home'),studio.connect('home')])
@@ -667,6 +697,7 @@ async function main(){
   const first=sandbox('home');prepareProfile(first)
   if(scenario==='travel')return travel(first)
   if(scenario==='batch')return batchFlow(first)
+  if(scenario==='picker')return pickerFlow(first)
   if(scenario==='offline'){
     execFileSync(python,['-m','hermes_cli.main','plugins','enable','hermes-linked-work'],
       {cwd:stock,env:envFor(first),stdio:['ignore','ignore','pipe'],timeout:120000})

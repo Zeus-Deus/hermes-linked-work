@@ -86,6 +86,24 @@ class ServiceTest(unittest.TestCase):
         self.context['HERMES_SESSION_PLATFORM']='external'
         self.assertIn('error',tool(action='propose',tasks=tasks))
 
+    def test_first_request_can_propose_an_unlisted_label_or_use_the_desktop_picker(self):
+        tool=self.tools['linked_worker']
+        call=tool['handler']
+        for answer in (None,[]):
+            self.ctx.request_client=lambda *a,**kw:answer
+            result=json.loads(call({'action':'devices'}))
+            self.assertEqual(result['devices'],[])
+            self.assertIn('propose',result['note'])
+            self.assertIn('picker',result['note'])
+        schema=tool['schema']['parameters']['properties']['tasks']['items']
+        self.assertNotIn('machine',schema['required'])
+        for task in [dict(machine='Studio',profile='default',task='Reply READY.'),dict(task='Reply READY.')]:
+            result=json.loads(call({'action':'propose','tasks':[task]}))
+            self.assertIn('::linked-work{',result['card'])
+            self.assertEqual(self.rpc['proposal']({'batch':result['batch']},session_id='local-origin')['items'],[task])
+            self.assertFalse(self.rpc['index']({})['jobs'])
+        self.assertIn('error',json.loads(call({'action':'propose','tasks':[{'task':' '}] })))
+
     def test_workspace_methods_are_scoped_and_advertised(self):
         self.assertIn('files',self.rpc)
         self.assertEqual(self.rpc['capabilities']({})['workspace'],1)

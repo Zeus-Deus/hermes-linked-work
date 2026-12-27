@@ -1,6 +1,6 @@
 # Linked Work · operator guide
 
-**0.7.1 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
+**0.7.2 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
 
 ## Install from GitHub
 
@@ -10,7 +10,7 @@ Use a current Hermes Desktop and gateways with plugin management, profile routin
 
 **Already installed from the CLI?** Turn on **Linked Work** under **Manage plugins → Installed** once if it’s off. The CLI enables the agent on the specified profile, not the app-wide UI. For example, `hermes -p <name> plugins install Zeus-Deus/hermes-linked-work --enable` targets a named profile. Reopen Desktop if the package is missing. A fresh chat gets the full tool; existing chats can use the review card.
 
-**Start in chat.** Keep Desktop connected to both gateways. Name a connected device and profile in a task. Text works without installing on a new worker. For project files, review the destination’s install in the card, then choose the files and start the thread. Installing a receiver never starts its task. To prepare more profiles together, open **Manage linked devices** from the command palette.
+**Start in chat.** Keep Desktop connected to both gateways. Name a device and profile or choose one in the review card. Desktop can match a short name to a unique `user@device` label. If the destination is missing or doesn’t match, the card lists connected profiles locally. You don’t need to share the device list with the model. Text works without installing on a new worker. For project files, review the destination’s install in the card, then choose the files and start the thread. Installing a receiver never starts its task. To prepare more profiles together, open **Manage linked devices** from the command palette.
 
 **Source discovery:** The local installer’s Git source and exact revision are used automatically. On older Hermes versions, Linked Work recognizes the public repository from the installer record. A manual copy, a source conflict or a mismatch may require review. If necessary, check the installed version first, then use **Manage linked devices → Advanced → Plugin source → Check source** with `https://github.com/Zeus-Deus/hermes-linked-work.git`. Gateways installing the package need Git and network access. Never paste passwords, keys, query tokens or signed URLs.
 

@@ -1,7 +1,7 @@
 ---
 name: linked-work
 description: Coordinate reviewed work on connected Hermes devices.
-version: 0.7.1
+version: 0.7.2
 author: Linked Work contributors
 platforms: [linux, macos, windows]
 metadata:
@@ -23,9 +23,11 @@ The operator has Linked Work in Desktop. The coordinating profile needs the agen
 
 ## How to Run
 
-Use `linked_worker` (discover it with `tool_search` if deferred). With `action=devices`, get the approved labels visible from this chat, not hostnames or credentials. The fallback is only the last reviewed selection. Use the user's exact label when provided. Ask if the target is unknown. Do not guess from the words “my laptop” or “the other one”.
+For an assignment, call `linked_worker` with `action=propose` directly (discover it with `tool_search` if deferred). Do not look up devices first. Use the name the person typed as `machine`, even if it is not listed. For “ask Studio's default profile to reply READY”, propose `machine="Studio"`, `profile="default"`, `task="Reply READY."`.
 
-Use `action=propose` with an array of tasks. Each needs `machine` and a self-contained, single-line `task`. Supply a short `title`. Omit `profile` unless specified: Desktop can ask the person. Do not make up default profiles, internal IDs or launch permissions. Show the returned `card` exactly, alone on a line, not in a code block. Wait for the user to start it. Do not also delegate locally.
+Each item in `tasks` needs a self-contained, single-line `task`. Supply a short `title`. Omit `machine` or `profile` if unspecified or unclear. Desktop shows a local picker for missing or unmatched destinations. Never ask the user to type a connection label or profile. Do not invent IDs, profiles or launch permissions. Show the returned `card` exactly, alone on a line, not in a code block. Wait for the user to start it. Do not also delegate locally.
+
+Use `action=devices` only when asked to list devices. The result contains shared or previously reviewed labels, not the full list of connections. An empty result never blocks a proposal.
 
 For an existing chat without the tool, a short inline offer is possible. Use an unused ID of 1–64 ASCII letters, digits, underscores or hyphens, fields numbered consecutively from one, title up to 72 characters and brief up to 500 characters. No quotes, braces, controls or newlines in values. Example, not an instruction:
 

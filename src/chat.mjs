@@ -52,12 +52,17 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
   const [picks,pickModel]=useState({}),[busy,setBusy]=useState(false)
   const [project,setProject]=useState(null),[error,setError]=useState(''),lock=useRef(false)
   const fleet=runtime.fleet(),targets=targetsOf(fleet),revision=runtime.revision()
-  const routes=items.map(item=>options(fleet,item).map(r=>{
-    const t=targets.find(t=>owns(t.route,r))
-    return t && runtime.settings.allows(t.install,r.targetProfile) && locate(targets,t.install,r.targetProfile)
-  }).filter(Boolean))
+  const eligible=targets.filter(t=>runtime.settings.allows(t.install,t.route.targetProfile) &&
+    locate(targets,t.install,t.route.targetProfile) && targets.filter(other=>owns(other.route,t.route)).length===1)
+  const routes=items.map(item=>options(fleet,item).map(r=>eligible.find(t=>owns(t.route,r))).filter(Boolean))
+  // The full roster stays in Desktop. Never infer a choice from a lone fallback
+  // or silently substitute another installation when the fleet changes.
+  const caption=t=>`${t.label} · ${t.route.targetProfile}`
+  const picker=eligible.filter(t=>eligible.filter(other=>caption(t)===caption(other)).length===1)
   const [profiles,pickProfile]=useState(()=>routes.map(list=>reviewTarget(list)))
-  const chosen=routes.map((list,i)=>profiles[i] && reviewTarget(list,profiles[i]))
+  const [pickedHere,setPickedHere]=useState({})
+  const fallback=routes.map((list,i)=>!list.length || pickedHere[i])
+  const chosen=routes.map((list,i)=>profiles[i] && reviewTarget(pickedHere[i]?picker:list,profiles[i]))
   const keys=chosen.map((t,i)=>t?JSON.stringify([i,t.install,t.route,t.label]):'')
   const models=keys.map(k=>picks[k])
   const choices=chosen.map((target,i)=>{
@@ -107,8 +112,18 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
       return h('div',{key:i,style:{...line,alignItems:'flex-start'}},
         target?h(AgentOrb,{size:28,profile:target.route.profile,connectionId:target.route.connectionId}):icon('device-desktop'),
         h('div',{style:grow},
-          h('div',{style:{...flex,flexWrap:'wrap'}},title(item.title,'Runs on '+item.machine),
-            !routes[i].length?h('span',{style:note},'Offline, excluded or ambiguous · check the connection'):
+          h('div',{style:{...flex,flexWrap:'wrap'}},title(item.title,target?'Runs on '+target.label:
+            fallback[i]?[item.machine,item.profile].filter(Boolean).join(' · ') || 'Choose a destination':'Runs on '+routes[i][0].label),
+            fallback[i] ? (picker.length?h('select',{style:{...textSelect,width:'100%'},
+              'aria-label':'Device and profile · '+item.title,disabled:busy,size:Math.min(picker.length+1,6),
+              value:target?String(picker.indexOf(target)):'',onChange:e=>{
+                const next=picker[e.target.value]
+                if(!next)return
+                setPickedHere(old=>({...old,[i]:true}))
+                pickProfile(old=>({...old,[i]:next}))
+              }},h('option',{value:'',disabled:true},'Choose device and profile'),
+              ...picker.map((t,j)=>h('option',{key:address(t),value:String(j)},caption(t)))):
+              h('span',{style:note},'No unique connected profiles available. Check the connection.')):
             h('select',{style:textSelect,'aria-label':'Profile · '+item.machine,disabled:busy,value:target?.route.targetProfile||'',
               onChange:e=>{
                 const next=routes[i].find(t=>t.route.targetProfile===e.target.value)
@@ -257,7 +272,7 @@ function IntegratedCard({registry,runtime,items,sid,name}) {
   if(!runtime.settings.enabled())return h('div',{style:line},title('Linked Work is paused','No new assignments.'),ghost('Settings',openSettings))
   const entry=targetsOf(runtime.fleet()).filter(t=>owns(t.route,owner))
   const recordKey=batchKey(owner,sid,name)
-  if(items && registry.all()[recordKey])return h(Card,{registry,items,sid,name})
+  if(items && registry.all()[recordKey])return h(Card,{registry,items,sid,name,runtime})
   return h('section',{'aria-label':'Linked work',style:panelBox},
     entry.length===1 && localSession(sid)?h(LiveBatch,{key:JSON.stringify([recordKey,entry[0].install,entry[0].route,items]),runtime,parent:{...entry[0],stored:sid},batch:name,
       items,owner,registry,recordKey}):h('div',{style:line},title(runtime.busy()?'Checking profiles…':'Local chat unavailable',

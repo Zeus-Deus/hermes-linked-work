@@ -212,7 +212,7 @@ class Fleet:
         for task in tasks:
             limits={'machine':120,'task':32000,'profile':120,'model':320,'provider':160,
                     'upstream':120,'reasoning':30,'context':20,'title':72,'project':10}
-            require(isinstance(task,dict) and {'machine','task'} <= set(task) <= set(limits))
+            require(isinstance(task,dict) and 'task' in task and set(task) <= set(limits))
             require(all(plain(v,limits[k]) for k,v in task.items()))
             require(task.get('project','none') in ('current','none'))
             require(task.get('context','standard') in ('standard','extended'))

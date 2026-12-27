@@ -2,7 +2,7 @@ import { routeOf, clean } from './core.mjs'
 import { verify } from './dispatch.mjs'
 
 export const packageName = 'hermes-linked-work'
-export const packageVersion = '0.7.1'
+export const packageVersion = '0.7.2'
 export const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.

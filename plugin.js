@@ -29,11 +29,11 @@ function normalizeItems(input, briefLimit=32000) {
   const limits={machine:120,profile:120,title:72,task:briefLimit,provider:160,model:320,upstream:120,reasoning:30,context:20,project:10}
   const items=[]
   for (const item of input) {
-    if (!item || typeof item!=='object' || !clean(item.machine) || !clean(item.task,briefLimit)) return null
+    if (!item || typeof item!=='object' || !clean(item.task,briefLimit)) return null
     if (Object.entries(item).some(([k,v])=>!Object.hasOwn(limits,k) || !clean(v,limits[k]))) return null
     if (item.context && !['standard','extended'].includes(item.context)) return null
     if (item.project && !['current','none'].includes(item.project)) return null
-    items.push({...item,machine:item.machine.trim(),title:item.title || Array.from(item.task).slice(0,60).join('')})
+    items.push({...item,...(item.machine?{machine:item.machine.trim()}:{}),title:item.title || Array.from(item.task).slice(0,60).join('')})
   }
   return items
 }
@@ -47,9 +47,19 @@ function routeOf(a) {
   }
 }
 
+// Match only display labels, never parse connection URLs or look up hosts.
+function accountHost(label) {
+  return /^[a-z0-9._-]+@([a-z0-9_-]+)$/i.exec(label)?.[1]
+}
+
 function options(fleet, item) {
-  const match = (label) =>
-    typeof label === 'string' && label.trim().toLowerCase() === item.machine.toLowerCase()
+  if (!item.machine) return []
+  const name=item.machine.trim().toLowerCase()
+  const match = label=>{
+    if(!clean(label,160))return false
+    const text=label.trim().toLowerCase()
+    return text===name || accountHost(text)===name || accountHost(name)===text
+  }
   const agents = fleet.agents.filter((a) => match(a.connectionLabel))
   const devices = new Set(
     [...agents, ...fleet.sources.filter((s) => match(s.label))].map((a) => a.connectionId)
@@ -57,7 +67,8 @@ function options(fleet, item) {
   if (devices.size !== 1) return []
   const [id] = devices
   if (!id || !fleet.sources.some((s) => s.connectionId === id && s.reachable === true)) return []
-  const list = agents.filter((a) => a.reachable !== false && clean(a.profile)).map(routeOf)
+  const list = fleet.agents.filter((a) => a.connectionId===id && (!a.connectionLabel || match(a.connectionLabel)) &&
+    a.reachable !== false && clean(a.profile)).map(routeOf)
   return list.filter(
     (r) =>
       clean(r.targetProfile) &&
@@ -595,7 +606,7 @@ function runRelay(ctx, registry, links, changed, runtime) {
 
 
 const packageName = 'hermes-linked-work'
-const packageVersion = '0.7.1'
+const packageVersion = '0.7.2'
 const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
@@ -1546,7 +1557,7 @@ function createRuntime(host,context,changed,files) {
     const explicit=/\blinked work\b/i.test(text) || /\b(?:delegate|assign|parallelize|distribute|offload|send|run|use|have|start)\b/i.test(text) &&
       (/\b(?:devices|machines|gateways)\b/i.test(text) || rows.some(r=>r.label?.length>2 && text.toLowerCase().includes(r.label.toLowerCase())))
     if(!explicit)return draft
-    const help='[Linked Work · Desktop feature. Only for explicit cross-device requests: use linked_worker propose if available; show the returned directive alone. If this chat predates the plugin, a standalone ::linked-work{id="unique-id" machine1="device label" title1="title" task1="short safe brief"} offers a review only. Use fresh IDs, consecutive numbers; optional profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Wait for the user to start it.]'
+    const help='[Linked Work · Desktop feature. For explicit assignments call linked_worker propose directly, without listing devices. Use the supplied device and profile even if unlisted. Omit unknown names for the Desktop picker; do not ask for a label. Show the returned directive alone. Without the tool, offer ::linked-work{id="unique-id" title1="title" task1="short safe brief"} for review. Use fresh IDs, consecutive numbers; optional machine1, profile1, provider1, upstream1, model1, reasoning1, context1="extended", project1="current" only as requested. No credentials. Wait for the user to start it.]'
     return {...draft,userText:text,text:text+'\n\n'+help}
   }
   function parentFor(owner,sid) {
@@ -2272,7 +2283,7 @@ function Managed({ registry, record, items, keyId }) {
       item: items[i], parent, managed: query.isError ? { state: 'unavailable' } : row })))
 }
 
-function Card({ registry, items, sid, name }) {
+function Card({ registry, items, sid, name, runtime }) {
   const digest = useQuery({
     queryKey: [id, 'digest', sid, name, items],
     queryFn: () => fingerprint(items),
@@ -2299,9 +2310,10 @@ function Card({ registry, items, sid, name }) {
                 'div',
                 null,
                 header('Linked work', `${count} thread${count === 1 ? '' : 's'}`),
-                ...record.jobs.map((job, i) =>
-                  h(Worker, { key: i, job, item: items[i], parent: record.parent })
-                )
+                ...record.jobs.map((job, i) => {
+                  const target=locate(targetsOf(runtime.fleet()),job.install,job.route.targetProfile)
+                  return h(Worker, { key: i, job, item:{...items[i],machine:target?.label || 'Offline'}, parent: record.parent })
+                })
               )
   return h(
     'section',
@@ -2335,7 +2347,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.7.1',
+  version: '0.7.2',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
@@ -2584,12 +2596,17 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
   const [picks,pickModel]=useState({}),[busy,setBusy]=useState(false)
   const [project,setProject]=useState(null),[error,setError]=useState(''),lock=useRef(false)
   const fleet=runtime.fleet(),targets=targetsOf(fleet),revision=runtime.revision()
-  const routes=items.map(item=>options(fleet,item).map(r=>{
-    const t=targets.find(t=>owns(t.route,r))
-    return t && runtime.settings.allows(t.install,r.targetProfile) && locate(targets,t.install,r.targetProfile)
-  }).filter(Boolean))
+  const eligible=targets.filter(t=>runtime.settings.allows(t.install,t.route.targetProfile) &&
+    locate(targets,t.install,t.route.targetProfile) && targets.filter(other=>owns(other.route,t.route)).length===1)
+  const routes=items.map(item=>options(fleet,item).map(r=>eligible.find(t=>owns(t.route,r))).filter(Boolean))
+  // The full roster stays in Desktop. Never infer a choice from a lone fallback
+  // or silently substitute another installation when the fleet changes.
+  const caption=t=>`${t.label} · ${t.route.targetProfile}`
+  const picker=eligible.filter(t=>eligible.filter(other=>caption(t)===caption(other)).length===1)
   const [profiles,pickProfile]=useState(()=>routes.map(list=>reviewTarget(list)))
-  const chosen=routes.map((list,i)=>profiles[i] && reviewTarget(list,profiles[i]))
+  const [pickedHere,setPickedHere]=useState({})
+  const fallback=routes.map((list,i)=>!list.length || pickedHere[i])
+  const chosen=routes.map((list,i)=>profiles[i] && reviewTarget(pickedHere[i]?picker:list,profiles[i]))
   const keys=chosen.map((t,i)=>t?JSON.stringify([i,t.install,t.route,t.label]):'')
   const models=keys.map(k=>picks[k])
   const choices=chosen.map((target,i)=>{
@@ -2639,8 +2656,18 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
       return h('div',{key:i,style:{...line,alignItems:'flex-start'}},
         target?h(AgentOrb,{size:28,profile:target.route.profile,connectionId:target.route.connectionId}):icon('device-desktop'),
         h('div',{style:grow},
-          h('div',{style:{...flex,flexWrap:'wrap'}},title(item.title,'Runs on '+item.machine),
-            !routes[i].length?h('span',{style:note},'Offline, excluded or ambiguous · check the connection'):
+          h('div',{style:{...flex,flexWrap:'wrap'}},title(item.title,target?'Runs on '+target.label:
+            fallback[i]?[item.machine,item.profile].filter(Boolean).join(' · ') || 'Choose a destination':'Runs on '+routes[i][0].label),
+            fallback[i] ? (picker.length?h('select',{style:{...textSelect,width:'100%'},
+              'aria-label':'Device and profile · '+item.title,disabled:busy,size:Math.min(picker.length+1,6),
+              value:target?String(picker.indexOf(target)):'',onChange:e=>{
+                const next=picker[e.target.value]
+                if(!next)return
+                setPickedHere(old=>({...old,[i]:true}))
+                pickProfile(old=>({...old,[i]:next}))
+              }},h('option',{value:'',disabled:true},'Choose device and profile'),
+              ...picker.map((t,j)=>h('option',{key:address(t),value:String(j)},caption(t)))):
+              h('span',{style:note},'No unique connected profiles available. Check the connection.')):
             h('select',{style:textSelect,'aria-label':'Profile · '+item.machine,disabled:busy,value:target?.route.targetProfile||'',
               onChange:e=>{
                 const next=routes[i].find(t=>t.route.targetProfile===e.target.value)
@@ -2789,7 +2816,7 @@ function IntegratedCard({registry,runtime,items,sid,name}) {
   if(!runtime.settings.enabled())return h('div',{style:line},title('Linked Work is paused','No new assignments.'),ghost('Settings',openSettings))
   const entry=targetsOf(runtime.fleet()).filter(t=>owns(t.route,owner))
   const recordKey=batchKey(owner,sid,name)
-  if(items && registry.all()[recordKey])return h(Card,{registry,items,sid,name})
+  if(items && registry.all()[recordKey])return h(Card,{registry,items,sid,name,runtime})
   return h('section',{'aria-label':'Linked work',style:panelBox},
     entry.length===1 && localSession(sid)?h(LiveBatch,{key:JSON.stringify([recordKey,entry[0].install,entry[0].route,items]),runtime,parent:{...entry[0],stored:sid},batch:name,
       items,owner,registry,recordKey}):h('div',{style:line},title(runtime.busy()?'Checking profiles…':'Local chat unavailable',
