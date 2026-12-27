@@ -1,11 +1,27 @@
 """Linked Work gateway half: profile-scoped coordinator and optional file receiver."""
 import os
 from pathlib import Path
+import re
 
 from .coordinator import Coordinator, require, validate, word
 from .service import register_service
 from .exchange import register_files
 from .transport import connect
+
+
+def _public_revision():
+    """Older gateways omit Git provenance from plugins.manage. Never return a private URL."""
+    try:
+        from hermes_cli.plugins_cmd_catalog import _install_record
+        record = _install_record(Path(__file__).resolve().parent)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return None
+    if not isinstance(record, dict) or record.get('catalog'):
+        return None
+    if record.get('source') != 'https://github.com/Zeus-Deus/hermes-linked-work.git':
+        return None
+    rev = record.get('revision')
+    return rev if isinstance(rev, str) and re.fullmatch(r'[0-9a-f]{40}', rev) else None
 
 
 def register(ctx):
@@ -54,7 +70,9 @@ def register(ctx):
         return result
 
     def capability(params, *, session_id=None, **_):
-        return {'install':install, 'profile':profile, 'relay':True, 'protocol':2, 'version':'0.7.0',
+        revision = _public_revision() if params.get('installation') is True else None
+        return {**({'public_revision': revision} if revision else {}),
+                'install':install, 'profile':profile, 'relay':True, 'protocol':2, 'version':'0.7.1',
                 'available':runner.permits(install,profile),
                 'workspace':int(os.name=='posix' and os.open in os.supports_dir_fd and hasattr(os,'O_NOFOLLOW')),
                 'peers':[{'install':i,'profile':p} for i,p in runner.peers]}

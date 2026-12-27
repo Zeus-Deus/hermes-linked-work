@@ -55,6 +55,7 @@ Replace `https` and the output path for each case:
 
 | Scenario | What it checks |
 | --- | --- |
+| `quick` | Install from Git in Desktop via the loopback HTTPS fixture. No settings or UI toggle. Verify the README text round trip with no receiver, then review only the selected destination for project files. Stop at the file picker before submitting the project. |
 | `offline` | Untracked local package on each profile, CLI activation on the first one, native Desktop toggle, batch enable of the remaining two profiles, and a reviewed READY reply. No package Git server. Hermes itself may still provision its runtime dependencies. |
 | `https` | Temporary loopback HTTPS Git origin, real native install and Desktop opt-in, reviewed batch, new profile and later gateway, device labels off/on, custom workspace location and reset. |
 | `setup` | Local Git fixture with a test-only source injection; separate from the unmodified tracked-install test. |

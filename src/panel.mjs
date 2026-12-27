@@ -21,14 +21,15 @@ const setupActionable=r=>['install','enable','disabled','update'].includes(r.sta
 const setupCount=rows=>rows.filter(r=>r.selected && setupActionable(r)).length
 const setupKeys=rows=>JSON.stringify(rows.filter(r=>setupActionable(r) || r.state==='source').map(r=>[address(r),r.state,r.review?.sha || r.updateTarget]))
 
-function SetupList({runtime,compact=false}) {
+function SetupList({runtime,compact=false,scope}) {
   useValue(signal)
-  const rows=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
+  const all=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
+  const rows=scope?all.filter(row=>scope.includes(row)):all
   const selected=rows.filter(r=>r.selected && setupActionable(r))
   const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[r.review.sha,r.review])).values()]
   const label=selected.every(r=>r.state==='update')?'Update':'Enable'
   const issue=runtime.failed()?'Could not refresh the connected profiles. Check your connection.':null
-  const apply=()=>void runtime.apply(revision).catch(()=>warn('Review the setup results and check again.'))
+  const apply=()=>void runtime.apply(revision,scope).catch(()=>warn('Review the setup results and check again.'))
   const count=selected.length
   const containsActions=rows.some(setupActionable)
   const visible=setupRows(rows,compact)
@@ -40,7 +41,7 @@ function SetupList({runtime,compact=false}) {
       r.route?h(AgentOrb,{size:25,profile:r.route.profile,connectionId:r.route.connectionId}):icon('remote'),
       title(name,[setupMessages[r.state] || 'Check this profile',r.version && `v${r.version}`].filter(Boolean).join(' · ')),
       setupActionable(r)?h(Checkbox,{'aria-label':'Select '+name,checked:!!r.selected,disabled:busy,
-        onCheckedChange:v=>runtime.select(i,v===true)}):
+        onCheckedChange:v=>runtime.select(all.indexOf(r),v===true)}):
         h('span',{style:{color:readyRow(r)?accent:muted}},icon(readyRow(r)?'check':r.state==='working'?'sync':'circle-outline')))
   }))
   return h('section',{'aria-label':'Linked Work setup',style:panelBox},
@@ -80,6 +81,10 @@ function SetupNotice({runtime}) {
       else warn('The linked connection changed. Reconnect and try again.')
     },{title:'Open coordinating chat · '+back.route.targetProfile}))
   if(!runtime.settings.enabled())return null
+  // Missing receivers are optional for text. Ask in the task card when files
+  // need one; keep new connections discoverable in Manage linked devices.
+  const origin=rows.find(r=>r.route && owns(r.route,owner))
+  if(!expanded && readyRow(origin) && !rows.some(r=>r.selected && ['enable','update'].includes(r.state)))return null
   const count=setupCount(rows)
   const missing=rows.filter(r=>r.state==='source').length
   if(!expanded && (runtime.storage.get('dismissed',null)===signature || (!count && !missing)))return null

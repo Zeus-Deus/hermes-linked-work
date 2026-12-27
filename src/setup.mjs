@@ -2,7 +2,8 @@ import { routeOf, clean } from './core.mjs'
 import { verify } from './dispatch.mjs'
 
 export const packageName = 'hermes-linked-work'
-export const packageVersion = '0.7.0'
+export const packageVersion = '0.7.1'
+export const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
 export const distribution = null
@@ -95,11 +96,18 @@ export function pluginRequest(host, target, verb, fields={}, timeout=25000) {
   return host.requestProfile(target.route, 'plugin.'+packageName+'.'+verb, params, timeout)
 }
 
-export async function capability(host, target) {
-  const caps=await pluginRequest(host,target,'capabilities')
+export async function capability(host, target, installation=false) {
+  const caps=await pluginRequest(host,target,'capabilities',installation?{installation:true}:{})
   if (!target.install || caps?.install!==target.install || caps.profile!==target.route.targetProfile)
     throw Error('Changed profile')
   return caps
+}
+
+// The URL is fixed by the package. Only the local installation can supply a source;
+// a receiver can attest its own revision, never select another machine's repository.
+export function publicRevision(caps) {
+  const rev=caps?.public_revision
+  return caps?.protocol===2 && caps.available!==false && typeof rev==='string' && exactRevision.test(rev) ? rev : undefined
 }
 
 const managePlugin = (host,t,action,data={})=>host.requestProfile(t.route,'plugins.manage',
@@ -122,12 +130,22 @@ async function checkPackage(host,target,source) {
     notice:staged?notice:null}
 }
 
+async function inspectProfile(host,row,source,allows) {
+  // Only inspection is optional. Identity and a successful list must already
+  // have established that the profile has no plugin.
+  // Verification or the apply preflight's list may have outlived consent.
+  if (!allows(row.install,row.route.targetProfile)) return {...row,state:'excluded',selected:false}
+  const review=await checkPackage(host,row,source).catch(()=>null)
+  return review ? {...row,review,state:'install',selected:true} : {...row,state:'inspect'}
+}
+
 async function scanProfile(host,settings,target,source) {
   const row={route:target.route,install:target.install,label:target.label,selected:false}
   if (!settings.allows(row.install,row.route.targetProfile)) return {...row,state:'excluded'}
   try {
     await verify(host,row)
     const list=await managePlugin(host,row,'list')
+    if (list.ok===false || !Array.isArray(list.plugins)) return {...row,state:'unavailable'}
     const matches=list.plugins.filter(p=>p.name===packageName || p.key===packageName)
     if (matches.length>1) return {...row,state:'ambiguous'}
     const plugin=matches[0]
@@ -139,16 +157,19 @@ async function scanProfile(host,settings,target,source) {
       if (plugin.status==='not enabled') return {...item,state:'enable',selected:true}
       if (plugin.status!=='enabled') return {...item,state:'review'}
       let caps
-      try { caps=await capability(host,row) } catch { return {...item,state:'restart'} }
+      const legacy=plugin.installed_sha==null && plugin.installed_source==null && !plugin.catalog_name
+      try { caps=await capability(host,row,legacy) } catch { return {...item,state:'restart'} }
+      if(legacy && publicRevision(caps)) {
+        item.revision=publicRevision(caps)
+        item.publicReceipt=true
+      }
       item.compatible=caps.protocol===2 && caps.relay!==false
       item.available=caps.available!==false
       item.workspace=caps.workspace===1
       if (plugin.update_available && !plugin.pinned_sha) return {...item,state:'update',selected:true}
       return {...item,state:item.compatible?'ready':'legacy'}
     }
-    if (!source) return {...row,state:'source'}
-    const review=await checkPackage(host,row,source)
-    return review ? {...row,review,state:'install',selected:true} : {...row,state:'inspect'}
+    return source ? inspectProfile(host,row,source,settings.allows) : {...row,state:'source'}
   } catch (e) {
     return {...row,state:[401,403,4003].includes(e?.code)?'permission':'unavailable'}
   }
@@ -166,11 +187,16 @@ export function workerReadiness(row,project){
   return 'blocked'
 }
 
-export async function setupInventory(host,settings,source=settings.source()) {
-  const fleet=await host.agents()
+export async function setupInventory(host,settings,source=settings.source(),fleet) {
+  const reviewKey=()=>{
+    const {repository,enabled,excluded}=settings.read()
+    return JSON.stringify([repository,enabled,excluded])
+  }
+  const requested=source && reviewKey()
+  fleet ??= await host.agents()
   const targets=targetsOf(fleet)
   const rows=await boundedMap(targets,3,t=>locate(targets,t.install,t.route.targetProfile)
-    ? scanProfile(host,settings,t,source) : {...t,state:'ambiguous',selected:false})
+    ? scanProfile(host,settings,t) : {...t,state:'ambiguous',selected:false})
   for (const s of fleet.sources) {
     if (s.reachable && targets.some(t=>t.route.connectionId===s.connectionId)) {
       for(const agent of fleet.agents.filter(a=>a.connectionId===s.connectionId && a.reachable===false)){
@@ -181,10 +207,27 @@ export async function setupInventory(host,settings,source=settings.source()) {
     if (!s.reachable || !targets.some(t=>t.route.connectionId===s.connectionId))
       rows.push({label:s.label || s.connectionId,selected:false,state:'offline',install:s.installId})
   }
+  return source ? inspectInventory(host,rows,source,(install,profile)=>
+    requested===reviewKey() && settings.allows(install,profile)) : rows
+}
+
+export async function inspectInventory(host,inventory,source,allows) {
+  const rows=await boundedMap(inventory,3,async row=>{
+    if (row.state!=='source') return row
+    if (!allows(row.install,row.route.targetProfile)) return {...row,state:'excluded',selected:false}
+    // Discovery and policy checks may have taken time. Recheck the machine
+    // before sending the source, without mutating the published inventory.
+    try { await verify(host,row) } catch { return {...row,state:'unavailable'} }
+    return inspectProfile(host,row,source,allows)
+  })
   // Never authorize inconsistent versions as a single installation.
   const hashes=new Set(rows.filter(r=>r.review).map(r=>r.review.sha))
   if (hashes.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
   return rows
+}
+
+function matchesReview(row,review) {
+  return !review || (row.revision===review.sha && (!row.publicReceipt || review.fields.identifier===publicRepository))
 }
 
 async function applyProfile(host,settings,entry) {
@@ -195,9 +238,10 @@ async function applyProfile(host,settings,entry) {
   try {
     const latest=locate(targetsOf(await host.agents()),install,route.targetProfile)
     if (!sameRoute(latest,entry) || latest.label!==entry.label) return state('changed')
+    if (!settings.allows(install,route.targetProfile)) return state('excluded')
     await verify(host,entry)
     const pre=await scanProfile(host,settings,entry,release)
-    if (pre.state==='ready') return review && review.sha!==pre.revision ? state('changed') : pre
+    if (pre.state==='ready') return matchesReview(pre,review) ? pre : state('changed')
     if (entry.state!==pre.state || entry.version!==pre.version || entry.revision!==pre.revision ||
         entry.updateTarget!==pre.updateTarget ||
         JSON.stringify(pre.review)!==JSON.stringify(entry.review)) return state('changed')
@@ -224,7 +268,7 @@ async function applyProfile(host,settings,entry) {
     if (result?.scan_blocked || result?.consent_required || result?.ok===false) return state('review')
     const after=await scanProfile(host,settings,latest,null)
     if (after.state!=='ready') return state(refusal || (['restart','permission','legacy'].includes(after.state)?after.state:'unconfirmed'))
-    if (review && after.revision!==review.sha) return state('changed')
+    if (!matchesReview(after,review)) return state('changed')
     if (action==='update' && exactRevision.test(entry.updateTarget) && after.revision!==entry.updateTarget) return state('changed')
     if (result?.restart_required || result?.activation?.missing_dependencies?.length) return state('restart')
     return result?.activation?.deferred?.tools?.length ? {...after,state:'next-chat'} : after

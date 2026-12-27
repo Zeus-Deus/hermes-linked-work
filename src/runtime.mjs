@@ -1,4 +1,4 @@
-import { targetsOf, address, locate, sameRoute, packageName, capability, readyRow, distribution, reviewedSource, settingsStore, setupInventory, applySetup, boundedMap, pluginRequest } from './setup.mjs'
+import { targetsOf, address, locate, sameRoute, packageName, capability, readyRow, distribution, publicRepository, publicRevision, reviewedSource, settingsStore, setupInventory, inspectInventory, applySetup, boundedMap, pluginRequest } from './setup.mjs'
 import { verify } from './dispatch.mjs'
 import { owns } from './links.mjs'
 import { collectJobs, advanceRelay } from './handoff.mjs'
@@ -12,8 +12,19 @@ export async function distributionFor(host,fleet) {
     try {
       await verify(host,entry)
       const list=await host.requestProfile(entry.route,'plugins.manage',{profile:entry.route.targetProfile,action:'list'},20000)
-      const row=list.plugins.find(p=>p.name===packageName && p.key===packageName && p.status==='enabled')
-      if(!row?.installed_sha)continue
+      const matches=list.plugins.filter(p=>p.name===packageName || p.key===packageName)
+      if(matches.length>1)return null
+      const row=matches[0]
+      if(row?.name!==packageName || row.key!==packageName || row.status!=='enabled')continue
+      if(row.installed_sha==null && row.installed_source==null && !row.catalog_name){
+        const revision=publicRevision(await capability(host,entry,true))
+        if(revision){
+          const source=reviewedSource(publicRepository,revision)
+          origins.set(JSON.stringify(source),source)
+        }
+        continue
+      }
+      if(!row.installed_sha)continue
       const source=reviewedSource(row.catalog_name===packageName?'catalog:'+packageName:row.installed_source,row.installed_sha)
       origins.set(JSON.stringify(source),source)
     } catch { /* Missing provenance: offer the source picker. Never invent a URL. */ }
@@ -22,7 +33,7 @@ export async function distributionFor(host,fleet) {
 }
 
 const fleetKey = fleet=>JSON.stringify([fleet.sources.map(s=>[s.connectionId,s.installId,s.label,s.reachable]),
-  fleet.agents.map(a=>[a.connectionId,a.profile,a.targetProfile,a.reachable])])
+  fleet.agents.map(a=>[a.connectionId,a.connectionKind,a.profile,a.targetProfile,a.reachable])])
 const activeEntry = j=>['sending','running','stopping','collecting'].includes(j.state) && j.relay
 const taskKey = (origin,job)=>JSON.stringify([address(origin),job.key])
 
@@ -30,7 +41,7 @@ const taskKey = (origin,job)=>JSON.stringify([address(origin),job.key])
 // A full foreground scan never authorizes an install: apply() consumes a captured set.
 export function createRuntime(host,context,changed,files) {
   let alive=true,rows=[],signature='',lastScan=0,snapshot={sources:[],agents:[]}
-  let scanning,probing,applying,pumping,refreshing=false,failed=false,revision=0
+  let scanning,inventoryReady,probing,applying,pumping,refreshing=false,failed=false,revision=0
   const records=new Map(), failures=new Map(), backoff=new Map(), running=new Set()
   const inventoryTimes=new Map(),sequence=new Map()
   let tick=0
@@ -103,7 +114,18 @@ export function createRuntime(host,context,changed,files) {
     const text=draft?.text
     if(!alive || !owner || !settings.enabled() || settings.read().hints===false || draft.userText!==undefined ||
       typeof text!=='string' || /^\s*[\/`]/.test(text) || /::linked-work|\b(?:don't|do not|never|avoid|without)\b/i.test(text))return draft
-    const origin=rows.find(r=>r.route && r.route.connectionId===owner.connectionId && r.route.profile===owner.profile)
+    // Install can finish before the first inventory. Only an explicit request
+    // waits, and the draft must still belong to this exact chat afterwards.
+    if(!lastScan && scanning && /\blinked work\b/i.test(text)) {
+      const sid=host.state.focusedStoredSessionId.get()
+      let timer
+      const timeout=new Promise(resolve=>{timer=setTimeout(resolve,4000)})
+      return Promise.race([inventoryReady,timeout]).finally(()=>clearTimeout(timer)).then(()=>{
+        if(!owns(owner,host.state.focusedSessionOwner.get()) || sid!==host.state.focusedStoredSessionId.get())return null
+        return lastScan?note(draft,owner):draft
+      })
+    }
+    const origin=rows.find(r=>r.route && owns(r.route,owner))
     if(!origin || !settings.allows(origin.install,origin.route.targetProfile) || origin.state==='disabled')return draft
     const explicit=/\blinked work\b/i.test(text) || /\b(?:delegate|assign|parallelize|distribute|offload|send|run|use|have|start)\b/i.test(text) &&
       (/\b(?:devices|machines|gateways)\b/i.test(text) || rows.some(r=>r.label?.length>2 && text.toLowerCase().includes(r.label.toLowerCase())))
@@ -167,13 +189,14 @@ export function createRuntime(host,context,changed,files) {
     // The same holds for a pause or exclusion that changed while a scan was reading.
     if(scanning)return scanning.then(()=>inspectedSource!==sourceKey() || inspectedPolicy!==policyKey()?scan():undefined)
     const requested=sourceKey(),choices=policyKey()
+    const current=()=>alive && sourceKey()===requested && policyKey()===choices
+    let release
+    inventoryReady=new Promise(resolve=>{release=resolve})
     scanning=(async()=>{
       try {
         const latest=fleet || await host.agents()
         probing=latest
-        // While paused every row is excluded without a request, so no source is needed.
-        const source=settings.enabled()?(settings.source() || await distributionFor(host,latest)):null
-        const probed=await setupInventory(host,local,source)
+        const probed=await setupInventory(host,local,null,latest)
         // Refresh backend exclusions independently of this laptop's local preferences.
         // Only a denial travels. A new gateway cannot silently authorize another machine.
         // The same read tells whether a profile missed a denial saved here; only then is it written.
@@ -231,57 +254,82 @@ export function createRuntime(host,context,changed,files) {
         const learned=policyChecks.filter(check=>check!==undefined)
         if(learned.length && learned.every(Boolean))blocked.clear()
         for(const entry of denied)blocked.add(entry)
-        const writes=pending()
+        const writes={...pending()}
         for(const row of probed)if(row.route){
           const key=address(row)
           const prior=writes[key]
           if(prior && readyRow(row)){
             if(prior.sha && prior.sha!==row.revision)Object.assign(row,{state:'changed',selected:false})
             delete writes[key]
-          } else if(prior && ['install','enable','disabled','update'].includes(row.state)){
+          } else if(prior && ['source','enable','disabled','update'].includes(row.state)){
             // A timed-out install may still be running. Never click through it on
             // behalf of a new window. Reconcile for the native request timeout.
             if(Date.now()-prior.time<120000)Object.assign(row,{state:'unconfirmed',selected:false})
             else delete writes[key]
           }
           if(row.available===false || !settings.allows(row.install,row.route.targetProfile))Object.assign(row,{state:'excluded',selected:false})
-          else if(row.selected && skipped.has(key))Object.assign(row,{selected:false,explicit:false})
         }
         const settled=await host.agents()
         if(fleetKey(latest)!==fleetKey(settled))throw Error('Roster changed')
+        if(!current())return
         const scopes=new Set(targetsOf(settled).map(address))
         for(const key of records.keys())if(!scopes.has(key))records.delete(key)
         // A profile that left is read again when it returns, not remembered as late.
         for(const key of lagging)if(!scopes.has(key))lagging.delete(key)
-        if(!alive || sourceKey()!==requested)return
         if(JSON.stringify(writes)!==JSON.stringify(pending()))rememberWrites(writes)
-        snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false; inspectedSource=requested
+        const publish=inventory=>{
+          snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false
+          update(inventory.map(r=>r.selected && skipped.has(address(r))?{...r,selected:false,explicit:false}:r))
+        }
+        let reviewed=probed
+        if(probed.some(r=>r.state==='source')){
+          // A verified, policy-checked absence is enough for text. Wake even a
+          // draft already waiting, but don't churn existing reviews on refresh.
+          if(!lastScan){publish(probed);release()}
+          const source=settings.source() || await distributionFor(host,settled)
+          if(!current())return
+          if(source)reviewed=await inspectInventory(host,probed,source,(install,profile)=>
+            current() && settings.allows(install,profile))
+          if(fleetKey(settled)!==fleetKey(await host.agents()))throw Error('Roster changed')
+          if(!current())return
+        }
+        inspectedSource=requested
+        inspectedPolicy=choices
+        publish(reviewed)
         // A profile that keeps refusing the write is retried each minute, not on every tick.
-        inspectedPolicy=choices; retryAt=lagging.size?lastScan+60000:0
-        update(probed)
+        retryAt=lagging.size?lastScan+60000:0
       } catch {failed=true}
-      finally {probing=null;scanning=null;changed()}
+      finally {release();probing=null;scanning=null;changed()}
     })()
     changed()
     await scanning
     if(alive && !failed)void pump()
   }
-  async function apply(expected=revision) {
-    if(!alive || failed || expected!==revision || !settings.enabled() || scanning || inspectedSource!==sourceKey())return
+  async function apply(expected=revision,scope) {
+    if(!alive || failed || expected!==revision || !settings.enabled() || scanning || inspectedSource!==sourceKey() || inspectedPolicy!==policyKey())return
     if(applying)return applying
-    const captured=rows
-    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && settings.allows(install,profile),
+    // An inline review is consent for its visible rows only. Match the exact
+    // objects from this inventory; never promote an empty or stale scope to all.
+    const inventory=rows
+    const captured=scope===undefined?inventory:inventory.filter(row=>scope.includes(row))
+    if(!captured.length)return
+    const publish=result=>{
+      const replacements=new Map(captured.map((row,i)=>[row,result[i]]))
+      update(inventory.map(row=>replacements.get(row) || row))
+    }
+    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && inspectedPolicy===policyKey() && settings.allows(install,profile),
       writing:(row,action)=>rememberWrites({...pending(),[address(row)]:{action,time:Date.now(),
         sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}})}
-    applying=applySetup(host,check,captured,update).then(results=>{
+    applying=applySetup(host,check,captured,publish).then(results=>{
       if(!alive)return
       const writes=pending()
       for(const row of results)if(row.route && row.state!=='unconfirmed')delete writes[address(row)]
       rememberWrites(writes)
-      update(results)
+      publish(results)
       if(alive && settings.read().deviceNames===true){
         const approved=new Set(shared())
-        shareLabels(true,results.filter((r,i)=>readyRow(r) && (captured[i].selected || approved.has(labelKey(r)))))
+        const selected=new Set(results.filter((_,i)=>captured[i].selected))
+        shareLabels(true,rows.filter(r=>readyRow(r) && (selected.has(r) || approved.has(labelKey(r)))))
       }
     }).catch(()=>{failed=true})
       .finally(()=>{applying=null;changed();void pump()})

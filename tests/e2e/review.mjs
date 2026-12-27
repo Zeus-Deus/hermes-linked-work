@@ -25,7 +25,7 @@ const fleet={sources:[{label:'Laptop',connectionId:'c1',installId:'origin',reach
 const state={focusedStoredSessionId:atom('local-stable'),focusedSessionOwner:atom({connectionId:'c1',profile:'laptop/main'})}
 const calls=[],ticks=[],disposals=[],contributions=new Map(),denials=new Map()
 let outage=true,failedCatalog=false,failedBatch=false,failedPolicy=false,failedOrigin=false
-let pendingOrigin
+let pendingOrigin,emptyWorkers=false
 const host={state,agents:async()=>structuredClone(fleet),requestProfile:async (route,m,p)=>{
  const install=fleet.sources.find(f=>f.connectionId===route.connectionId).installId
  const profile=route.targetProfile
@@ -33,6 +33,7 @@ const host={state,agents:async()=>structuredClone(fleet),requestProfile:async (r
  if(m==='profiles.list')return {install_id:install}
  if(m==='plugins.manage'){
   assert.equal(p.action,'list')
+  if(emptyWorkers && install!=='origin')return {plugins:[]}
   if(outage && profile==='tester')throw Error('test cold boot')
   if(failedOrigin && install==='origin')throw Error('origin probe unavailable')
   return {plugins:[{name:'hermes-linked-work',key:'hermes-linked-work',version:'0.7.0',status:'enabled'}]}
@@ -145,7 +146,27 @@ try {
  assert(button().disabled)
  assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
  console.log('Verified review recovery, failed catalog, replacement installs, changed task and no submissions.')
+ // A text-only worker can start immediately. File setup must never select
+ // unrelated siblings merely because they are connected to the same gateway.
+ emptyWorkers=true;fleet.sources[1].installId='bare'
+ await act(async()=>{tick()})
+ screen.rerender(mount({id:'quick',machine1:'Studio',profile1:'tester',task1:'Reply READY.'}))
+ await screen.findByText(/Worker only/);await waitFor(()=>assert(!button().disabled))
+ assert(!screen.queryByRole('region',{name:'Linked Work setup'}))
+ const notice=render(contributions.get('setup').render())
+ assert.equal(notice.container.textContent,'','An optional receiver must not prompt for setup in ordinary chats')
+ notice.unmount()
+ screen.rerender(mount({id:'files',machine1:'Studio',profile1:'tester',task1:'Review.',project1:'current'}))
+ const setup=await screen.findByRole('region',{name:'Linked Work setup'})
+ assert(setup.textContent.includes('Studio · tester'))
+ assert(!setup.textContent.includes('Studio · default'),'Do not offer to install on a sibling')
+ assert(button().disabled)
+ assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
  screen.rerender(h(QueryClientProvider,{client},contributions.get('settings').render()))
+ emptyWorkers=false;fleet.sources[1].installId='third'
+ await act(async()=>{tick()})
+ await waitFor(()=>assert(screen.container.textContent.includes('Studio · tester') && !screen.container.textContent.includes('Needs a package source')))
+ console.log('PASS text without setup and project-only receiver scope.')
  const toggle=()=>screen.getByRole('switch',{name:'Use Studio'})
  // Block, then let one gateway miss the lift while a different one misses a read.
  fireEvent.click(toggle());await waitFor(()=>assert(!toggle().disabled && !toggle().checked))

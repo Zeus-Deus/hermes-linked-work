@@ -10,17 +10,22 @@ Ask another Hermes profile to take a task, even on a different computer. Follow 
 
 ## Install
 
-With Git and a recent Hermes Desktop, run this locally. No build step is needed.
+In Hermes Desktop, open **Manage plugins → Install from Git** (+), paste `Zeus-Deus/hermes-linked-work` and click **Install**. That turns on both the plugin and its Desktop UI.
+
+Try *Use Linked Work to ask Studio’s tester to reply READY.* Substitute your connected device and profile. Review the brief and click **Start thread**.
+
+Text tasks need no setup on the worker. For files, approve the receiving profile in the chat when prompted. Keep Desktop connected for replies.
+
+<details>
+<summary>Terminal install</summary>
 
 ```sh
 hermes plugins install Zeus-Deus/hermes-linked-work --enable
 ```
 
-1. In **Manage plugins → Installed**, turn on **Linked Work**.
-2. Open **Manage linked devices** from the command palette and enable the profiles you trust. [Missing a package source?](GUIDE.md#install-from-github)
-3. In a new chat, try *Use Linked Work to ask Studio’s tester to reply READY.* Substitute your device and profile names, review the card and click **Start thread**.
+The CLI enables the current profile only. Turn on **Linked Work** once under **Manage plugins → Installed**. No reinstall needed.
 
-Keep Desktop connected for replies. Each profile uses its own permissions and model credits.
+</details>
 
 ## Uninstall
 
@@ -30,4 +35,4 @@ hermes plugins remove hermes-linked-work
 
 This removes the plugin from the current profile, not other profiles or saved work.
 
-[Setup, file sharing and recovery](GUIDE.md) · 0.7.0 preview · Screenshots from Linux with demo profiles and scripted replies.
+[Setup, file sharing and recovery](GUIDE.md) · 0.7.1 preview · Screenshots from Linux with demo profiles and scripted replies.

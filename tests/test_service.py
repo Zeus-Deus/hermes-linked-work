@@ -32,6 +32,28 @@ class ServiceTest(unittest.TestCase):
         with patch.dict('os.environ',{'_HERMES_GATEWAY':'0'}):plugin.register(ctx)
         for callback in self.unload:self.addCleanup(callback)
 
+    def test_only_the_public_installer_receipt_can_supply_legacy_provenance(self):
+        from unittest.mock import Mock
+        sha='a'*40
+        read=Mock()
+        public='https://github.com/Zeus-Deus/hermes-linked-work.git'
+        with patch.dict(sys.modules,{'hermes_cli.plugins_cmd_catalog':SimpleNamespace(_install_record=read)}):
+            caps=self.rpc['capabilities']
+            self.assertNotIn('public_revision',caps({}))
+            read.assert_not_called()
+            read.return_value={'source':public,'revision':sha}
+            self.assertEqual(caps({'installation':True}).get('public_revision'),sha)
+            read.assert_called_once_with(Path(__file__).resolve().parents[1])
+            for source in [public+'?x=1',public+'#nested',public.replace('github.com','other.invalid'),
+                           public.replace('https://','https://fixture@'),'file:///other',None]:
+                read.return_value={'source':source,'revision':sha}
+                self.assertEqual(caps({'installation':True}),caps({}))
+            for rev in [None,'branch',sha[:8],sha+'\n',{}]:
+                read.return_value={'source':public,'revision':rev}
+                self.assertEqual(caps({'installation':True}),caps({}))
+            read.side_effect=OSError('unavailable')
+            self.assertEqual(caps({'installation':True}),caps({}))
+
     def test_registration_tools_proposals_exclusions_and_index(self):
         self.assertIn('linked-work',self.skills)
         self.assertTrue(self.skills['linked-work'].is_file())

@@ -595,7 +595,8 @@ function runRelay(ctx, registry, links, changed, runtime) {
 
 
 const packageName = 'hermes-linked-work'
-const packageVersion = '0.7.0'
+const packageVersion = '0.7.1'
+const publicRepository = 'https://github.com/Zeus-Deus/hermes-linked-work.git'
 // A distribution may supply a reviewed HTTPS / catalog source or a staged, local Git checkout.
 // This object is replaced only by the packager, never by chat text or an inventory response.
 const distribution = null
@@ -688,11 +689,18 @@ function pluginRequest(host, target, verb, fields={}, timeout=25000) {
   return host.requestProfile(target.route, 'plugin.'+packageName+'.'+verb, params, timeout)
 }
 
-async function capability(host, target) {
-  const caps=await pluginRequest(host,target,'capabilities')
+async function capability(host, target, installation=false) {
+  const caps=await pluginRequest(host,target,'capabilities',installation?{installation:true}:{})
   if (!target.install || caps?.install!==target.install || caps.profile!==target.route.targetProfile)
     throw Error('Changed profile')
   return caps
+}
+
+// The URL is fixed by the package. Only the local installation can supply a source;
+// a receiver can attest its own revision, never select another machine's repository.
+function publicRevision(caps) {
+  const rev=caps?.public_revision
+  return caps?.protocol===2 && caps.available!==false && typeof rev==='string' && exactRevision.test(rev) ? rev : undefined
 }
 
 const managePlugin = (host,t,action,data={})=>host.requestProfile(t.route,'plugins.manage',
@@ -715,12 +723,22 @@ async function checkPackage(host,target,source) {
     notice:staged?notice:null}
 }
 
+async function inspectProfile(host,row,source,allows) {
+  // Only inspection is optional. Identity and a successful list must already
+  // have established that the profile has no plugin.
+  // Verification or the apply preflight's list may have outlived consent.
+  if (!allows(row.install,row.route.targetProfile)) return {...row,state:'excluded',selected:false}
+  const review=await checkPackage(host,row,source).catch(()=>null)
+  return review ? {...row,review,state:'install',selected:true} : {...row,state:'inspect'}
+}
+
 async function scanProfile(host,settings,target,source) {
   const row={route:target.route,install:target.install,label:target.label,selected:false}
   if (!settings.allows(row.install,row.route.targetProfile)) return {...row,state:'excluded'}
   try {
     await verify(host,row)
     const list=await managePlugin(host,row,'list')
+    if (list.ok===false || !Array.isArray(list.plugins)) return {...row,state:'unavailable'}
     const matches=list.plugins.filter(p=>p.name===packageName || p.key===packageName)
     if (matches.length>1) return {...row,state:'ambiguous'}
     const plugin=matches[0]
@@ -732,16 +750,19 @@ async function scanProfile(host,settings,target,source) {
       if (plugin.status==='not enabled') return {...item,state:'enable',selected:true}
       if (plugin.status!=='enabled') return {...item,state:'review'}
       let caps
-      try { caps=await capability(host,row) } catch { return {...item,state:'restart'} }
+      const legacy=plugin.installed_sha==null && plugin.installed_source==null && !plugin.catalog_name
+      try { caps=await capability(host,row,legacy) } catch { return {...item,state:'restart'} }
+      if(legacy && publicRevision(caps)) {
+        item.revision=publicRevision(caps)
+        item.publicReceipt=true
+      }
       item.compatible=caps.protocol===2 && caps.relay!==false
       item.available=caps.available!==false
       item.workspace=caps.workspace===1
       if (plugin.update_available && !plugin.pinned_sha) return {...item,state:'update',selected:true}
       return {...item,state:item.compatible?'ready':'legacy'}
     }
-    if (!source) return {...row,state:'source'}
-    const review=await checkPackage(host,row,source)
-    return review ? {...row,review,state:'install',selected:true} : {...row,state:'inspect'}
+    return source ? inspectProfile(host,row,source,settings.allows) : {...row,state:'source'}
   } catch (e) {
     return {...row,state:[401,403,4003].includes(e?.code)?'permission':'unavailable'}
   }
@@ -759,11 +780,16 @@ function workerReadiness(row,project){
   return 'blocked'
 }
 
-async function setupInventory(host,settings,source=settings.source()) {
-  const fleet=await host.agents()
+async function setupInventory(host,settings,source=settings.source(),fleet) {
+  const reviewKey=()=>{
+    const {repository,enabled,excluded}=settings.read()
+    return JSON.stringify([repository,enabled,excluded])
+  }
+  const requested=source && reviewKey()
+  fleet ??= await host.agents()
   const targets=targetsOf(fleet)
   const rows=await boundedMap(targets,3,t=>locate(targets,t.install,t.route.targetProfile)
-    ? scanProfile(host,settings,t,source) : {...t,state:'ambiguous',selected:false})
+    ? scanProfile(host,settings,t) : {...t,state:'ambiguous',selected:false})
   for (const s of fleet.sources) {
     if (s.reachable && targets.some(t=>t.route.connectionId===s.connectionId)) {
       for(const agent of fleet.agents.filter(a=>a.connectionId===s.connectionId && a.reachable===false)){
@@ -774,10 +800,27 @@ async function setupInventory(host,settings,source=settings.source()) {
     if (!s.reachable || !targets.some(t=>t.route.connectionId===s.connectionId))
       rows.push({label:s.label || s.connectionId,selected:false,state:'offline',install:s.installId})
   }
+  return source ? inspectInventory(host,rows,source,(install,profile)=>
+    requested===reviewKey() && settings.allows(install,profile)) : rows
+}
+
+async function inspectInventory(host,inventory,source,allows) {
+  const rows=await boundedMap(inventory,3,async row=>{
+    if (row.state!=='source') return row
+    if (!allows(row.install,row.route.targetProfile)) return {...row,state:'excluded',selected:false}
+    // Discovery and policy checks may have taken time. Recheck the machine
+    // before sending the source, without mutating the published inventory.
+    try { await verify(host,row) } catch { return {...row,state:'unavailable'} }
+    return inspectProfile(host,row,source,allows)
+  })
   // Never authorize inconsistent versions as a single installation.
   const hashes=new Set(rows.filter(r=>r.review).map(r=>r.review.sha))
   if (hashes.size>1) for (const r of rows) if(r.review) Object.assign(r,{state:'changed',selected:false})
   return rows
+}
+
+function matchesReview(row,review) {
+  return !review || (row.revision===review.sha && (!row.publicReceipt || review.fields.identifier===publicRepository))
 }
 
 async function applyProfile(host,settings,entry) {
@@ -788,9 +831,10 @@ async function applyProfile(host,settings,entry) {
   try {
     const latest=locate(targetsOf(await host.agents()),install,route.targetProfile)
     if (!sameRoute(latest,entry) || latest.label!==entry.label) return state('changed')
+    if (!settings.allows(install,route.targetProfile)) return state('excluded')
     await verify(host,entry)
     const pre=await scanProfile(host,settings,entry,release)
-    if (pre.state==='ready') return review && review.sha!==pre.revision ? state('changed') : pre
+    if (pre.state==='ready') return matchesReview(pre,review) ? pre : state('changed')
     if (entry.state!==pre.state || entry.version!==pre.version || entry.revision!==pre.revision ||
         entry.updateTarget!==pre.updateTarget ||
         JSON.stringify(pre.review)!==JSON.stringify(entry.review)) return state('changed')
@@ -817,7 +861,7 @@ async function applyProfile(host,settings,entry) {
     if (result?.scan_blocked || result?.consent_required || result?.ok===false) return state('review')
     const after=await scanProfile(host,settings,latest,null)
     if (after.state!=='ready') return state(refusal || (['restart','permission','legacy'].includes(after.state)?after.state:'unconfirmed'))
-    if (review && after.revision!==review.sha) return state('changed')
+    if (!matchesReview(after,review)) return state('changed')
     if (action==='update' && exactRevision.test(entry.updateTarget) && after.revision!==entry.updateTarget) return state('changed')
     if (result?.restart_required || result?.activation?.missing_dependencies?.length) return state('restart')
     return result?.activation?.deferred?.tools?.length ? {...after,state:'next-chat'} : after
@@ -1384,8 +1428,19 @@ async function distributionFor(host,fleet) {
     try {
       await verify(host,entry)
       const list=await host.requestProfile(entry.route,'plugins.manage',{profile:entry.route.targetProfile,action:'list'},20000)
-      const row=list.plugins.find(p=>p.name===packageName && p.key===packageName && p.status==='enabled')
-      if(!row?.installed_sha)continue
+      const matches=list.plugins.filter(p=>p.name===packageName || p.key===packageName)
+      if(matches.length>1)return null
+      const row=matches[0]
+      if(row?.name!==packageName || row.key!==packageName || row.status!=='enabled')continue
+      if(row.installed_sha==null && row.installed_source==null && !row.catalog_name){
+        const revision=publicRevision(await capability(host,entry,true))
+        if(revision){
+          const source=reviewedSource(publicRepository,revision)
+          origins.set(JSON.stringify(source),source)
+        }
+        continue
+      }
+      if(!row.installed_sha)continue
       const source=reviewedSource(row.catalog_name===packageName?'catalog:'+packageName:row.installed_source,row.installed_sha)
       origins.set(JSON.stringify(source),source)
     } catch { /* Missing provenance: offer the source picker. Never invent a URL. */ }
@@ -1394,7 +1449,7 @@ async function distributionFor(host,fleet) {
 }
 
 const fleetKey = fleet=>JSON.stringify([fleet.sources.map(s=>[s.connectionId,s.installId,s.label,s.reachable]),
-  fleet.agents.map(a=>[a.connectionId,a.profile,a.targetProfile,a.reachable])])
+  fleet.agents.map(a=>[a.connectionId,a.connectionKind,a.profile,a.targetProfile,a.reachable])])
 const activeEntry = j=>['sending','running','stopping','collecting'].includes(j.state) && j.relay
 const taskKey = (origin,job)=>JSON.stringify([address(origin),job.key])
 
@@ -1402,7 +1457,7 @@ const taskKey = (origin,job)=>JSON.stringify([address(origin),job.key])
 // A full foreground scan never authorizes an install: apply() consumes a captured set.
 function createRuntime(host,context,changed,files) {
   let alive=true,rows=[],signature='',lastScan=0,snapshot={sources:[],agents:[]}
-  let scanning,probing,applying,pumping,refreshing=false,failed=false,revision=0
+  let scanning,inventoryReady,probing,applying,pumping,refreshing=false,failed=false,revision=0
   const records=new Map(), failures=new Map(), backoff=new Map(), running=new Set()
   const inventoryTimes=new Map(),sequence=new Map()
   let tick=0
@@ -1475,7 +1530,18 @@ function createRuntime(host,context,changed,files) {
     const text=draft?.text
     if(!alive || !owner || !settings.enabled() || settings.read().hints===false || draft.userText!==undefined ||
       typeof text!=='string' || /^\s*[\/`]/.test(text) || /::linked-work|\b(?:don't|do not|never|avoid|without)\b/i.test(text))return draft
-    const origin=rows.find(r=>r.route && r.route.connectionId===owner.connectionId && r.route.profile===owner.profile)
+    // Install can finish before the first inventory. Only an explicit request
+    // waits, and the draft must still belong to this exact chat afterwards.
+    if(!lastScan && scanning && /\blinked work\b/i.test(text)) {
+      const sid=host.state.focusedStoredSessionId.get()
+      let timer
+      const timeout=new Promise(resolve=>{timer=setTimeout(resolve,4000)})
+      return Promise.race([inventoryReady,timeout]).finally(()=>clearTimeout(timer)).then(()=>{
+        if(!owns(owner,host.state.focusedSessionOwner.get()) || sid!==host.state.focusedStoredSessionId.get())return null
+        return lastScan?note(draft,owner):draft
+      })
+    }
+    const origin=rows.find(r=>r.route && owns(r.route,owner))
     if(!origin || !settings.allows(origin.install,origin.route.targetProfile) || origin.state==='disabled')return draft
     const explicit=/\blinked work\b/i.test(text) || /\b(?:delegate|assign|parallelize|distribute|offload|send|run|use|have|start)\b/i.test(text) &&
       (/\b(?:devices|machines|gateways)\b/i.test(text) || rows.some(r=>r.label?.length>2 && text.toLowerCase().includes(r.label.toLowerCase())))
@@ -1539,13 +1605,14 @@ function createRuntime(host,context,changed,files) {
     // The same holds for a pause or exclusion that changed while a scan was reading.
     if(scanning)return scanning.then(()=>inspectedSource!==sourceKey() || inspectedPolicy!==policyKey()?scan():undefined)
     const requested=sourceKey(),choices=policyKey()
+    const current=()=>alive && sourceKey()===requested && policyKey()===choices
+    let release
+    inventoryReady=new Promise(resolve=>{release=resolve})
     scanning=(async()=>{
       try {
         const latest=fleet || await host.agents()
         probing=latest
-        // While paused every row is excluded without a request, so no source is needed.
-        const source=settings.enabled()?(settings.source() || await distributionFor(host,latest)):null
-        const probed=await setupInventory(host,local,source)
+        const probed=await setupInventory(host,local,null,latest)
         // Refresh backend exclusions independently of this laptop's local preferences.
         // Only a denial travels. A new gateway cannot silently authorize another machine.
         // The same read tells whether a profile missed a denial saved here; only then is it written.
@@ -1603,57 +1670,82 @@ function createRuntime(host,context,changed,files) {
         const learned=policyChecks.filter(check=>check!==undefined)
         if(learned.length && learned.every(Boolean))blocked.clear()
         for(const entry of denied)blocked.add(entry)
-        const writes=pending()
+        const writes={...pending()}
         for(const row of probed)if(row.route){
           const key=address(row)
           const prior=writes[key]
           if(prior && readyRow(row)){
             if(prior.sha && prior.sha!==row.revision)Object.assign(row,{state:'changed',selected:false})
             delete writes[key]
-          } else if(prior && ['install','enable','disabled','update'].includes(row.state)){
+          } else if(prior && ['source','enable','disabled','update'].includes(row.state)){
             // A timed-out install may still be running. Never click through it on
             // behalf of a new window. Reconcile for the native request timeout.
             if(Date.now()-prior.time<120000)Object.assign(row,{state:'unconfirmed',selected:false})
             else delete writes[key]
           }
           if(row.available===false || !settings.allows(row.install,row.route.targetProfile))Object.assign(row,{state:'excluded',selected:false})
-          else if(row.selected && skipped.has(key))Object.assign(row,{selected:false,explicit:false})
         }
         const settled=await host.agents()
         if(fleetKey(latest)!==fleetKey(settled))throw Error('Roster changed')
+        if(!current())return
         const scopes=new Set(targetsOf(settled).map(address))
         for(const key of records.keys())if(!scopes.has(key))records.delete(key)
         // A profile that left is read again when it returns, not remembered as late.
         for(const key of lagging)if(!scopes.has(key))lagging.delete(key)
-        if(!alive || sourceKey()!==requested)return
         if(JSON.stringify(writes)!==JSON.stringify(pending()))rememberWrites(writes)
-        snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false; inspectedSource=requested
+        const publish=inventory=>{
+          snapshot=settled; signature=fleetKey(settled); lastScan=Date.now(); failed=false
+          update(inventory.map(r=>r.selected && skipped.has(address(r))?{...r,selected:false,explicit:false}:r))
+        }
+        let reviewed=probed
+        if(probed.some(r=>r.state==='source')){
+          // A verified, policy-checked absence is enough for text. Wake even a
+          // draft already waiting, but don't churn existing reviews on refresh.
+          if(!lastScan){publish(probed);release()}
+          const source=settings.source() || await distributionFor(host,settled)
+          if(!current())return
+          if(source)reviewed=await inspectInventory(host,probed,source,(install,profile)=>
+            current() && settings.allows(install,profile))
+          if(fleetKey(settled)!==fleetKey(await host.agents()))throw Error('Roster changed')
+          if(!current())return
+        }
+        inspectedSource=requested
+        inspectedPolicy=choices
+        publish(reviewed)
         // A profile that keeps refusing the write is retried each minute, not on every tick.
-        inspectedPolicy=choices; retryAt=lagging.size?lastScan+60000:0
-        update(probed)
+        retryAt=lagging.size?lastScan+60000:0
       } catch {failed=true}
-      finally {probing=null;scanning=null;changed()}
+      finally {release();probing=null;scanning=null;changed()}
     })()
     changed()
     await scanning
     if(alive && !failed)void pump()
   }
-  async function apply(expected=revision) {
-    if(!alive || failed || expected!==revision || !settings.enabled() || scanning || inspectedSource!==sourceKey())return
+  async function apply(expected=revision,scope) {
+    if(!alive || failed || expected!==revision || !settings.enabled() || scanning || inspectedSource!==sourceKey() || inspectedPolicy!==policyKey())return
     if(applying)return applying
-    const captured=rows
-    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && settings.allows(install,profile),
+    // An inline review is consent for its visible rows only. Match the exact
+    // objects from this inventory; never promote an empty or stale scope to all.
+    const inventory=rows
+    const captured=scope===undefined?inventory:inventory.filter(row=>scope.includes(row))
+    if(!captured.length)return
+    const publish=result=>{
+      const replacements=new Map(captured.map((row,i)=>[row,result[i]]))
+      update(inventory.map(row=>replacements.get(row) || row))
+    }
+    const check={allows:(install,profile)=>alive && inspectedSource===sourceKey() && inspectedPolicy===policyKey() && settings.allows(install,profile),
       writing:(row,action)=>rememberWrites({...pending(),[address(row)]:{action,time:Date.now(),
         sha:row.review?.sha || (/^[a-f0-9]{40}$/.test(row.updateTarget)?row.updateTarget:null)}})}
-    applying=applySetup(host,check,captured,update).then(results=>{
+    applying=applySetup(host,check,captured,publish).then(results=>{
       if(!alive)return
       const writes=pending()
       for(const row of results)if(row.route && row.state!=='unconfirmed')delete writes[address(row)]
       rememberWrites(writes)
-      update(results)
+      publish(results)
       if(alive && settings.read().deviceNames===true){
         const approved=new Set(shared())
-        shareLabels(true,results.filter((r,i)=>readyRow(r) && (captured[i].selected || approved.has(labelKey(r)))))
+        const selected=new Set(results.filter((_,i)=>captured[i].selected))
+        shareLabels(true,rows.filter(r=>readyRow(r) && (selected.has(r) || approved.has(labelKey(r)))))
       }
     }).catch(()=>{failed=true})
       .finally(()=>{applying=null;changed();void pump()})
@@ -2243,7 +2335,7 @@ const openSettings = () => host.navigate('/settings?tab=plugins&plugin=hermes-li
 export default {
   id,
   name: 'Linked Work',
-  version: '0.7.0',
+  version: '0.7.1',
   description: 'Review and start linked threads on connected Hermes profiles.',
   register(ctx) {
     const runtime=createRuntime(host,ctx,refresh,workspaceUI)
@@ -2321,14 +2413,15 @@ const setupActionable=r=>['install','enable','disabled','update'].includes(r.sta
 const setupCount=rows=>rows.filter(r=>r.selected && setupActionable(r)).length
 const setupKeys=rows=>JSON.stringify(rows.filter(r=>setupActionable(r) || r.state==='source').map(r=>[address(r),r.state,r.review?.sha || r.updateTarget]))
 
-function SetupList({runtime,compact=false}) {
+function SetupList({runtime,compact=false,scope}) {
   useValue(signal)
-  const rows=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
+  const all=runtime.rows(),revision=runtime.revision(),busy=runtime.busy()
+  const rows=scope?all.filter(row=>scope.includes(row)):all
   const selected=rows.filter(r=>r.selected && setupActionable(r))
   const reviews=[...new Map(selected.filter(r=>r.review).map(r=>[r.review.sha,r.review])).values()]
   const label=selected.every(r=>r.state==='update')?'Update':'Enable'
   const issue=runtime.failed()?'Could not refresh the connected profiles. Check your connection.':null
-  const apply=()=>void runtime.apply(revision).catch(()=>warn('Review the setup results and check again.'))
+  const apply=()=>void runtime.apply(revision,scope).catch(()=>warn('Review the setup results and check again.'))
   const count=selected.length
   const containsActions=rows.some(setupActionable)
   const visible=setupRows(rows,compact)
@@ -2340,7 +2433,7 @@ function SetupList({runtime,compact=false}) {
       r.route?h(AgentOrb,{size:25,profile:r.route.profile,connectionId:r.route.connectionId}):icon('remote'),
       title(name,[setupMessages[r.state] || 'Check this profile',r.version && `v${r.version}`].filter(Boolean).join(' · ')),
       setupActionable(r)?h(Checkbox,{'aria-label':'Select '+name,checked:!!r.selected,disabled:busy,
-        onCheckedChange:v=>runtime.select(i,v===true)}):
+        onCheckedChange:v=>runtime.select(all.indexOf(r),v===true)}):
         h('span',{style:{color:readyRow(r)?accent:muted}},icon(readyRow(r)?'check':r.state==='working'?'sync':'circle-outline')))
   }))
   return h('section',{'aria-label':'Linked Work setup',style:panelBox},
@@ -2380,6 +2473,10 @@ function SetupNotice({runtime}) {
       else warn('The linked connection changed. Reconnect and try again.')
     },{title:'Open coordinating chat · '+back.route.targetProfile}))
   if(!runtime.settings.enabled())return null
+  // Missing receivers are optional for text. Ask in the task card when files
+  // need one; keep new connections discoverable in Manage linked devices.
+  const origin=rows.find(r=>r.route && owns(r.route,owner))
+  if(!expanded && readyRow(origin) && !rows.some(r=>r.selected && ['enable','update'].includes(r.state)))return null
   const count=setupCount(rows)
   const missing=rows.filter(r=>r.state==='source').length
   if(!expanded && (runtime.storage.get('dismissed',null)===signature || (!count && !missing)))return null
@@ -2506,7 +2603,7 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
   })
   const wantsProject=items.some(i=>i.project==='current')
   const hasProject=!!project?.selected?.some(Boolean)
-  const needsSetup=choices.some(c=>c.target && c.readiness==='setup')
+  const setupScope=choices.filter(c=>c.target && c.readiness==='setup').map(c=>c.receiver)
   const possible=!suspended && choices.every(({target,pick,readiness})=>target && pick && ['ready','worker'].includes(readiness)) && (!hasProject || !!project?.spec) &&
     (!wantsProject || !!project) && !runtime.failed() && !runtime.applying()
   const confirm=async()=>{
@@ -2559,7 +2656,7 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
           target && choices[i].readiness==='blocked' && h('div',{style:fileRow},
             h('span',{style:note},setupMessages[choices[i].receiver?.state] || 'Check this profile.'),ghost('Settings',openSettings))))
     }),
-    needsSetup && h(SetupList,{runtime,compact:true}),
+    setupScope.length>0 && h(SetupList,{runtime,compact:true,scope:setupScope}),
     !manual && runtime.files?.chooser?.({parent,runtime,items,choices,value:project,change:setProject,busy}),
     h('div',{style:line},
       h('span',{style:{...note,...grow,margin:0},role:error?'alert':undefined},error || (manual?'You forward the replies. No project or model overrides.':

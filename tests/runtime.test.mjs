@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRuntime, distributionFor } from '../src/runtime.mjs'
+import { workerReadiness } from '../src/setup.mjs'
 
 function fixture() {
   const fleet={sources:[{connectionId:'base',installId:'alpha',label:'Studio',reachable:true}],agents:[
@@ -41,6 +42,30 @@ test('discover the trusted local install source, not a random connected reposito
   assert.equal(await distributionFor(f.host,f.fleet),null)
 })
 
+test('older local gateways can identify the public release without accepting URLs from a peer',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  delete f.installed.installed_source;delete f.installed.installed_sha
+  const identifier='https://github.com/Zeus-Deus/hermes-linked-work.git'
+  let caps={install:'alpha',profile:'default',protocol:2,public_revision:f.rev,installed_source:'https://other.invalid/repo'}
+  const lookups=[]
+  f.host.requestProfile=async (route,method,args)=>{
+    if(method.endsWith('.capabilities') && args.installation){lookups.push(route);return caps}
+    return call(route,method,args)
+  }
+  assert.deepEqual(await distributionFor(f.host,f.fleet),{identifier,revision:f.rev})
+  for(const delta of [{profile:'other'},{install:'replaced'},{public_revision:'main'},{public_revision:null},{available:false},{protocol:1}]){
+    const prev=caps;caps={...caps,...delta}
+    assert.equal(await distributionFor(f.host,f.fleet),null);caps=prev
+  }
+  f.installed.installed_sha='b'.repeat(40)
+  assert.equal(await distributionFor(f.host,f.fleet),null,'do not replace contradictory native metadata')
+  delete f.installed.installed_sha
+  f.fleet.agents[0].connectionKind='remote'
+  assert.equal(await distributionFor(f.host,f.fleet),null)
+  assert(lookups.length && lookups.every(r=>r.mode==='local'))
+  assert.equal(f.calls.filter(c=>c.args.action==='install').length,0)
+})
+
 test('checking a source during initial discovery refreshes the rows with the new source, without installing',async()=>{
   const f=fixture(),call=f.host.requestProfile
   f.plugins.clear()
@@ -70,6 +95,26 @@ test('a changed repository invalidates an old setup button before its next inspe
   runtime.settings.setSource('https://example.org/different.git')
   await runtime.apply(revision)
   assert.equal(f.calls.filter(c=>c.args.action==='install').length,0)
+  f.disposers.forEach(d=>d())
+})
+
+test('a project review can install just its selected receiver, not every eligible profile',async()=>{
+  const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
+  f.fleet.sources.push({connectionId:'away',installId:'other',label:'Laptop',reachable:true})
+  for(const name of ['tester','artist'])f.fleet.agents.push({connectionId:'away',connectionKind:'remote',connectionLabel:'Laptop',profile:name,targetProfile:name})
+  await client.scan()
+  const selected=client.rows().find(r=>r.route.targetProfile==='tester')
+  const pending=client.rows().find(r=>r.route.targetProfile==='artist')
+  assert(selected.selected && pending.selected)
+  const revision=client.revision()
+  await client.apply(revision,[])
+  assert.equal(f.plugins.size,1,'an empty scope must not mean the fleet')
+  await client.apply(revision,[{...selected,install:'replaced'}])
+  assert.equal(f.plugins.size,1)
+  await client.apply(revision,[selected])
+  assert.deepEqual(f.calls.filter(c=>c.args.action==='install').map(c=>c.key),['other-tester'])
+  assert.equal(client.rows().find(r=>r.route.targetProfile==='artist').selected,true)
+  assert.equal(client.rows().find(r=>r.route.targetProfile==='tester').state,'ready')
   f.disposers.forEach(d=>d())
 })
 
@@ -283,6 +328,124 @@ test('approved roster handoff contains labels only and is limited to the visible
   await client.exclude('remote-id',true)
   assert.equal(callbacks.devices(req).length,1)
   f.disposers.forEach(d=>d());assert.equal(callbacks.devices(req),null)
+})
+
+for(const phase of ['queued','verifying','applying'])for(const change of ['exclude','pause','replace','dispose']){
+  test(`do not disclose a ${phase} repository after ${change}`,async()=>{
+    const f=fixture(),call=f.host.requestProfile,client=createRuntime(f.host,f.context,()=>{})
+    client.settings.setSource(f.src)
+    for(let i=1;i<=4;i++){
+      const id='remote'+i
+      f.fleet.sources.push({connectionId:id,installId:id,label:id,reachable:true})
+      f.fleet.agents.push({connectionId:id,connectionKind:'remote',profile:'tester'})
+    }
+    if(phase==='applying')await client.scan()
+    const gate=Promise.withResolvers(),started=Promise.withResolvers(),sent=[]
+    let active=0,listed=false,checks=0
+    f.host.requestProfile=async (route,method,args)=>{
+      const last=route.connectionId==='remote4'
+      if(last && method==='profiles.list' && listed){
+        checks++
+        if(phase==='verifying'){started.resolve();await gate.promise}
+      }
+      if(last && args.action==='list'){
+        listed=true
+        if(phase==='applying'){started.resolve();await gate.promise}
+      }
+      if(args.action==='inspect'){
+        sent.push([route.connectionId,args.identifier])
+        if(phase==='queued' && !last){if(++active===3)started.resolve();await gate.promise}
+      }
+      return call(route,method,args)
+    }
+    const work=phase==='applying'?client.apply(client.revision(),client.rows().filter(r=>r.install==='remote4')):client.scan()
+    await started.promise
+    if(change==='pause')client.settings.setEnabled(false)
+    if(change==='exclude')client.settings.exclude('remote4',true)
+    if(change==='replace')client.settings.setSource('https://example.org/replacement.git')
+    if(change==='dispose')f.disposers.forEach(d=>d())
+    gate.resolve();await work
+    assert(!sent.some(([id])=>id==='remote4'),'stale repository disclosed')
+    if(phase==='queued'){assert.equal(sent.length,3);assert.equal(checks,0)}
+    assert(!f.calls.some(c=>c.args.action==='install'))
+    if(change!=='dispose')f.disposers.forEach(d=>d())
+  })
+}
+
+function legacyWorker(inspect) {
+  const f=fixture(),call=f.host.requestProfile,owner={profile:'default',connectionId:'base'}
+  delete f.installed.installed_source;delete f.installed.installed_sha
+  f.fleet.sources.push({connectionId:'away',installId:'other',label:'Laptop',reachable:true})
+  f.fleet.agents.push({connectionId:'away',connectionKind:'remote',connectionLabel:'Laptop',profile:'tester'})
+  f.host.state={focusedSessionOwner:{get:()=>owner},focusedStoredSessionId:{get:()=> 'local-chat'}}
+  f.host.requestProfile=async (route,method,args)=>{
+    if(args.action==='inspect')await inspect()
+    const result=await call(route,method,args)
+    if(method.endsWith('.capabilities') && args.installation)result.public_revision=f.rev
+    return result
+  }
+  return {...f,owner,client:createRuntime(f.host,f.context,()=>{})}
+}
+
+test('the first request and text worker are ready before optional Git inspection finishes',async()=>{
+  const gate=Promise.withResolvers(),started=Promise.withResolvers()
+  const f=legacyWorker(()=>{started.resolve();return gate.promise})
+  const scan=f.client.scan(),draft={text:'Use Linked Work to ask Laptop’s tester to reply READY.'}
+  const first=f.client.note(draft,f.owner)
+  try {
+    await started.promise
+    const hint=await first
+    assert.equal(hint.userText,draft.text)
+    assert.match(hint.text,/::linked-work/)
+    assert(f.calls.some(c=>c.method.endsWith('.policy')))
+    assert.equal(workerReadiness(f.client.rows().find(r=>r.install==='other'),false),'worker')
+  } finally {gate.resolve();await scan;f.disposers.forEach(d=>d())}
+  assert.equal(f.client.rows().find(r=>r.install==='other').state,'install')
+})
+
+test('optional Git inspection timeout leaves confirmed absence usable for text alone',async()=>{
+  let attempts=0
+  const f=legacyWorker(()=>{attempts++;throw Error('timed out')})
+  await f.client.scan()
+  const row=f.client.rows().find(r=>r.install==='other')
+  assert.equal(attempts,1)
+  assert.equal(workerReadiness(row,false),'worker')
+  assert.equal(workerReadiness(row,true),'setup')
+  assert(!row.selected && !row.review)
+  await f.client.apply()
+  assert(!f.calls.some(c=>c.args.action==='install'))
+  f.disposers.forEach(d=>d())
+})
+
+test('the first explicit request waits for discovery but normal chat never waits',async()=>{
+  const f=fixture(),call=f.host.requestProfile,gate=Promise.withResolvers()
+  const owner={profile:'default',connectionId:'base'}
+  f.host.state={focusedSessionOwner:{get:()=>owner},focusedStoredSessionId:{get:()=> 'local-chat'}}
+  f.host.requestProfile=async (...args)=>{await gate.promise;return call(...args)}
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  const scan=runtime.scan()
+  const normal={text:'What is left before release?'}
+  const explicit={text:'Use Linked Work to ask Studio’s tester to reply READY.'}
+  assert.equal(runtime.note(normal,owner),normal)
+  const first=runtime.note(explicit,owner)
+  gate.resolve();await scan
+  const hint=await first
+  assert.equal(hint.userText,explicit.text)
+  assert.match(hint.text,/::linked-work/)
+  assert(!f.calls.some(c=>c.method==='prompt.submit' || c.args.action==='install'))
+  f.disposers.forEach(d=>d())
+})
+
+test('a pending first request cannot follow focus into another chat',async()=>{
+  const f=fixture(),owner={profile:'default',connectionId:'base'}
+  let sid='local-chat'
+  f.host.state={focusedSessionOwner:{get:()=>owner},focusedStoredSessionId:{get:()=>sid}}
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  const scan=runtime.scan()
+  const first=runtime.note({text:'Use Linked Work to confirm READY.'},owner)
+  sid='local-other';await scan
+  assert.equal(await first,null)
+  f.disposers.forEach(d=>d())
 })
 
 test('current-chat discovery offers only a card format, never the private roster or an implicit launch',async()=>{

@@ -1,16 +1,18 @@
 # Linked Work · operator guide
 
-**0.7.0 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
+**0.7.1 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
 
 ## Install from GitHub
 
 Use a current Hermes Desktop and gateways with plugin management, profile routing and durable prompt receipts. The plugin includes the built Desktop UI, Python backend and chat skill. It works in Chats. Activity is optional. This preview uses some internal Hermes APIs, so check compatibility after a Hermes update. The [test suite](https://github.com/Zeus-Deus/hermes-linked-work/tree/main/tests/e2e) ran on Linux with [this Hermes build](https://github.com/NousResearch/hermes-agent/commit/03c5a0cdb689c5e3ef92aca6bb24964ca8ed01f9), isolated gateways and scripted providers, not two physical computers.
 
-1. Connect the gateways you trust in Desktop. Run `hermes plugins install Zeus-Deus/hermes-linked-work --enable` in the local Hermes installation used by Desktop. For a named profile use `hermes -p <name> plugins install Zeus-Deus/hermes-linked-work --enable`. Install and enable the UI on each Desktop you plan to use.
-2. In **Manage plugins → Installed**, search for *Linked Work* and switch on the Desktop UI. The CLI enables the agent plugin, not this switch. Reopen Desktop if the package is missing.
-3. Open **Manage linked devices** from the command palette. Check the source and selected profiles, then choose **Enable on N profiles** if offered. Wait for **Ready**, then open a fresh chat. Keep Desktop connected to both gateways for automatic delivery.
+**In Desktop:** On the local computer, go to **Manage plugins → Install from Git** (+), enter `Zeus-Deus/hermes-linked-work` and confirm **Install** for the profile you want to chat from. This installs and enables the agent and the Desktop UI together. No build, key or separate coordinator is needed.
 
-Desktop can reuse the local installation’s Git URL and revision. If it cannot identify one source, enter `https://github.com/Zeus-Deus/hermes-linked-work.git` under **Advanced → Plugin source → Check source**. Each gateway needs Git and network access to the repository. Never paste passwords, keys, query tokens or signed URLs.
+**Already installed from the CLI?** Turn on **Linked Work** under **Manage plugins → Installed** once if it’s off. The CLI enables the agent on the specified profile, not the app-wide UI. For example, `hermes -p <name> plugins install Zeus-Deus/hermes-linked-work --enable` targets a named profile. Reopen Desktop if the package is missing. A fresh chat gets the full tool; existing chats can use the review card.
+
+**Start in chat.** Keep Desktop connected to both gateways. Name a connected device and profile in a task. Text works without installing on a new worker. For project files, review the destination’s install in the card, then choose the files and start the thread. Installing a receiver never starts its task. To prepare more profiles together, open **Manage linked devices** from the command palette.
+
+**Source discovery:** The local installer’s Git source and exact revision are used automatically. On older Hermes versions, Linked Work recognizes the public repository from the installer record. A manual copy, a source conflict or a mismatch may require review. If necessary, check the installed version first, then use **Manage linked devices → Advanced → Plugin source → Check source** with `https://github.com/Zeus-Deus/hermes-linked-work.git`. Gateways installing the package need Git and network access. Never paste passwords, keys, query tokens or signed URLs.
 
 Review the source, revision, capabilities and selected profiles. **Enable on N profiles** is one confirmation for those rows, not a permanent approval of other machines or future code. It does not launch a task. A later connection or profile gets its own review. Untick a row to skip it. Dismissing a notice does not install anything. Use the device switch to exclude a device from work, not just from installation.
 

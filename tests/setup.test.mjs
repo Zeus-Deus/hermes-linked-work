@@ -33,6 +33,23 @@ function fixture() {
   return {host,storage,settings,routes,calls,installed,drop:()=>{flaky=true}}
 }
 
+test('legacy receivers must confirm the same public revision after installation',async()=>{
+  const identifier='https://github.com/Zeus-Deus/hermes-linked-work.git'
+  for(const [url,revision,expected] of [[identifier,sha,'next-chat'],[identifier,'e'.repeat(40),'changed'],
+      [identifier,null,'changed'],[release.identifier,sha,'changed']]){
+    const f=fixture(),call=f.host.requestProfile
+    f.host.requestProfile=async (route,m,p)=>{
+      const answer=await call(route,m,p)
+      if(p.action==='list')for(const entry of answer.plugins)delete entry.installed_sha
+      if(m.endsWith('.capabilities') && p.installation)answer.public_revision=revision
+      return answer
+    }
+    const rows=await setupInventory(f.host,f.settings,{identifier:url,revision:sha})
+    const after=await applySetup(f.host,f.settings,rows.slice(0,1),()=>{})
+    assert.equal(after[0].state,expected)
+  }
+})
+
 test('a review keeps the chosen profile across refreshes but not a same-name replacement',async()=>{
   const {reviewTarget,targetsOf}=await import('../src/setup.mjs')
   const list=targetsOf(inventory()).filter(t=>t.label==='Studio')

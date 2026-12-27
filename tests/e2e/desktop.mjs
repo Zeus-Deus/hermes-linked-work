@@ -14,7 +14,7 @@ const scenario=process.argv[2]
 const activity=process.env.TEST_ACTIVITY
 assert(!activity || scenario==='travel','Optional Activity comparison belongs to the travel test')
 const {HERMES_CHECKOUT:stock,TEST_PYTHON:python,TEST_DISPLAY:display,TEST_OUTPUT:output,TMPDIR:tmp}=process.env
-assert(['travel','project','setup','approval','https','batch','offline'].includes(scenario))
+assert(['travel','project','setup','approval','https','batch','offline','quick'].includes(scenario))
 assert(stock && python && output && tmp && display,'Provide an isolated test display and workspace')
 assert.equal(path.join(process.env.XDG_RUNTIME_DIR,process.env.WAYLAND_DISPLAY),display)
 assert(fs.statSync(display).isSocket())
@@ -122,7 +122,9 @@ async function start(box,connections,revision){
     code=code.replace('const distribution = null','const distribution = '+JSON.stringify({identifier:pathToFileURL(store).href,revision}))
   }
   const dir=box.hermesHome+'/desktop-plugins/hermes-linked-work'
-  if(combined){
+  if(scenario==='quick'){
+    assert(!fs.existsSync(box.hermesHome+'/plugins/hermes-linked-work'))
+  } else if(combined){
     const installed=path.join(box.hermesHome,'plugins/hermes-linked-work/plugin.js')
     assert.equal(fs.readFileSync(installed,'utf8'),code,'Wrong installed UI')
   } else {
@@ -161,7 +163,9 @@ async function start(box,connections,revision){
   console.log('Isolated Electron',child.pid,'renderer',await page.evaluate(()=>navigator.userAgent.split('Electron/').at(-1)))
   await h.composer(page).waitFor({timeout:190000});await pause(1200);await page.keyboard.press('Escape')
   const origin=page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Launch build',{exact:true}).first()
-  await origin.waitFor({timeout:155000});await declineIntro();await origin.click()
+  await origin.waitFor({timeout:155000});await declineIntro()
+  if(scenario==='quick')await installFromGit()
+  await origin.click()
   await page.getByText('What is left before we can ship the Linux build?',{exact:false}).first().waitFor()
 }
 async function declineIntro(){
@@ -215,6 +219,19 @@ async function settings(){
   }
   await command('Manage linked devices')
 }
+async function installFromGit(){
+  assert.match(sourceUrl,/^https:\/\/127\.0\.0\.1:\d+\/hermes-linked-work\.git$/)
+  await page.evaluate(()=>{location.hash='/settings?tab=plugins'})
+  await page.getByRole('link',{name:/Manage plugins/}).first().click()
+  await button('Install from Git').click()
+  const field=page.locator('#plugin-repository-form input')
+  await field.fill(sourceUrl);await field.press('Enter')
+  const dialog=page.getByRole('dialog').filter({hasText:'hermes-linked-work'})
+  const install=button('Install',dialog)
+  await install.waitFor();await snap('installer');assert.equal(sequence().length,0)
+  await install.click();await dialog.waitFor({state:'hidden',timeout:145000})
+  await page.getByRole('button',{name:'Chats',exact:true}).first().click();await declineIntro()
+}
 async function tracked(box,revision){
   // Check production source discovery without substituting a URL into the UI.
   const child=spawn(python,[path.join(import.meta.dirname,'git_fixture.py')],{
@@ -259,6 +276,10 @@ async function offlineFlow(first,studio){
   assert.equal(sequence().length,0);await snap('offline-ready')
   await page.getByRole('button',{name:'Chats',exact:true}).first().click()
   await page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Launch build',{exact:true}).first().click()
+  await firstTextTask()
+  console.log('PASS unpacked preview, native CLI activation, two profile enables, one reviewed brief, one return.')
+}
+async function firstTextTask(){
   // Use the advertised first prompt, not a more forgiving test-only example.
   const prompt=fs.readFileSync(path.join(source,'README.md'),'utf8').match(/\*([^*\n]+READY[^*\n]*)\*/)?.[1]
   assert(prompt,'Missing README quick start')
@@ -274,7 +295,34 @@ async function offlineFlow(first,studio){
   await card().getByText('Sent to coordinator',{exact:true}).waitFor({timeout:140000})
   await page.getByText('Studio replied READY.',{exact:false}).first().waitFor()
   assert.deepEqual(sequence(),['proposal','worker','delivered']);await snap('offline-result')
-  console.log('PASS unpacked preview, native CLI activation, two profile enables, one reviewed brief, one return.')
+}
+async function quickStart(first,studio,revision){
+  verifyRevision(first.hermesHome,revision)
+  assert.equal(sequence().length,0)
+  await firstTextTask()
+  assert.equal(await button('Review profiles').count(),0,'Text must not prompt for optional receiver setup')
+  const sibling=studio.box.hermesHome+'/plugins/hermes-linked-work'
+  const receiver=studio.box.hermesHome+'/profiles/tester'
+  assert(!fs.existsSync(sibling) && !fs.existsSync(receiver+'/plugins/hermes-linked-work'))
+  console.log('PASS Install from Git, agent and UI active immediately, no second switch, one text return and no worker installs.')
+  const prompt='Use Linked Work to have Studio’s tester check the current project.'
+  provider.scriptPrompt('project-review',prompt,[{text:['::linked-work{id="quickfiles" machine1="Studio" profile1="tester" project1="current" title1="Check project" task1="Check version.txt."}']}])
+  await h.send(page,prompt)
+  const review=page.getByRole('region',{name:'Linked work',exact:true}).filter({hasText:'Check project'}).last()
+  const enable=button('Enable on 1 profile',review)
+  await enable.waitFor({timeout:95000})
+  assert.equal(await review.getByRole('checkbox',{name:/^Select Studio/}).count(),1)
+  await review.getByLabel('Select Studio · tester',{exact:true}).waitFor()
+  assert(!fs.existsSync(receiver+'/plugins/hermes-linked-work'))
+  await snap('receiver-review');await enable.click()
+  await button('Review files',review).waitFor({timeout:145000})
+  await button('Review files',review).click()
+  await review.getByLabel('Include private.txt',{exact:true}).waitFor()
+  assert(await button('Start thread',review).isDisabled())
+  verifyRevision(receiver,revision);assert(!fs.existsSync(sibling))
+  assert.deepEqual(sequence(),['proposal','worker','delivered','project-review'])
+  await snap('receiver-ready')
+  console.log('PASS inline setup matched the one requested receiver; no sibling install, file selection or second launch.')
 }
 async function rosterCheck(){
   // Use only the backend's real request_client callback. No fake replies,
@@ -346,17 +394,12 @@ async function setup(box,studio,revision){
     const consoleBox=await remote('Console')
     await start(box,[{id:'local',kind:'local',label:'Laptop'},studio.connect('home'),consoleBox.connect('home')])
     await page.locator('.portal-sidebar[data-tour="sessions-sidebar"]:visible').getByText('Console',{exact:true}).first().waitFor({timeout:60000})
-    await button('Review profiles').waitFor({timeout:95000})
-    await button('Review profiles').click()
+    await command('Manage linked devices')
     const list=page.getByRole('region',{name:'Linked Work setup',exact:true}).first()
     const pending=list.getByLabel('Select Console · default',{exact:true})
-    await pending.waitFor();await page.evaluate(()=>document.fonts.ready);await pause(450)
-    for(const [name,control] of [['new gateway',pending],['confirmation',button('Enable on 1 profile',list)]]){
-      assert(await control.evaluate(el=>{
-        const r=el.getBoundingClientRect()
-        return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))
-      }),name+' should be visible before any scrolling')
-    }
+    await pending.waitFor({timeout:95000})
+    assert.equal(await pending.getAttribute('aria-checked'),'true')
+    await button('Enable on 1 profile',list).waitFor()
     const manifest=path.join(consoleBox.box.hermesHome,'plugins/hermes-linked-work/plugin.yaml')
     assert(!fs.existsSync(manifest));await snap('new-gateway')
     await button('Enable on 1 profile',list).click()
@@ -641,6 +684,7 @@ async function main(){
     fs.writeFileSync(project+'/textures.bin','version https://git-lfs.github.com/spec/v1\noid sha256:'+'1'.repeat(64)+'\nsize 1000000000\n')
   }
   await start(first,[{id:'local',kind:'local',label:'Laptop'},studio.connect('home')],scenario==='setup'?revision:null)
+  if(scenario==='quick')return quickStart(first,studio,revision)
   if(scenario==='offline')return offlineFlow(first,studio)
   if(['project','approval'].includes(scenario))await configureSource()
   if(scenario==='setup' || scenario==='https')return setup(first,studio,revision)

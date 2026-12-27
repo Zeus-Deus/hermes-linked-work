@@ -71,7 +71,7 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
   })
   const wantsProject=items.some(i=>i.project==='current')
   const hasProject=!!project?.selected?.some(Boolean)
-  const needsSetup=choices.some(c=>c.target && c.readiness==='setup')
+  const setupScope=choices.filter(c=>c.target && c.readiness==='setup').map(c=>c.receiver)
   const possible=!suspended && choices.every(({target,pick,readiness})=>target && pick && ['ready','worker'].includes(readiness)) && (!hasProject || !!project?.spec) &&
     (!wantsProject || !!project) && !runtime.failed() && !runtime.applying()
   const confirm=async()=>{
@@ -124,7 +124,7 @@ function ReviewBatch({runtime,parent,batch,items,after,owner,manual,recordKey,re
           target && choices[i].readiness==='blocked' && h('div',{style:fileRow},
             h('span',{style:note},setupMessages[choices[i].receiver?.state] || 'Check this profile.'),ghost('Settings',openSettings))))
     }),
-    needsSetup && h(SetupList,{runtime,compact:true}),
+    setupScope.length>0 && h(SetupList,{runtime,compact:true,scope:setupScope}),
     !manual && runtime.files?.chooser?.({parent,runtime,items,choices,value:project,change:setProject,busy}),
     h('div',{style:line},
       h('span',{style:{...note,...grow,margin:0},role:error?'alert':undefined},error || (manual?'You forward the replies. No project or model overrides.':
