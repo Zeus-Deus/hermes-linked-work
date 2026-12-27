@@ -1,0 +1,15 @@
+node_modules/
+__pycache__/
+*.pyc
+.cache/
+.env*
+*.db*
+*.sqlite*
+*.log
+*.png
+!docs/screens/review.png
+!docs/screens/progress.png
+!docs/screens/changes.png
+*.zip
+*.local
+.DS_Store

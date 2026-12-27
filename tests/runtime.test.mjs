@@ -1,0 +1,395 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createRuntime, distributionFor } from '../src/runtime.mjs'
+
+function fixture() {
+  const fleet={sources:[{connectionId:'base',installId:'alpha',label:'Studio',reachable:true}],agents:[
+    {connectionId:'base',connectionKind:'local',connectionLabel:'Studio',profile:'default'}]}
+  const disposers=[],calls=[],storage=new Map(),plugins=new Map(),rules=new Map()
+  const src='https://example.org/hub/linked-work.git',rev='e'.repeat(40)
+  const installed={name:'hermes-linked-work',key:'hermes-linked-work',version:'0.7.0',installed_source:src,installed_sha:rev,status:'enabled'}
+  plugins.set('alpha-default',installed)
+  const context={storage,onDispose:f=>disposers.push(f),setInterval:()=>{}}
+  const host={agents:async()=>structuredClone(fleet),requestProfile:async (route,method,args)=>{
+    const source=fleet.sources.find(s=>s.connectionId===route.connectionId)
+    if(!source?.reachable)throw Error('offline')
+    const install=source.installId,key=install+'-'+route.targetProfile
+    calls.push({method,args,key})
+    if(method==='profiles.list')return {install_id:install}
+    if(method==='plugins.manage'){
+      if(args.action==='list')return {plugins:plugins.has(key)?[plugins.get(key)]:[]}
+      if(args.action==='inspect')return {agent:true,sha:rev,agent_name:installed.name,ok:true}
+      if(args.action==='install'){plugins.set(key,{...installed});return {ok:true,enabled:true}}
+      throw Error('unsupported')
+    }
+    if(!plugins.has(key))throw Error('not installed')
+    if(method.endsWith('.capabilities'))return {install,profile:route.targetProfile,available:true,protocol:2}
+    if(method.endsWith('.index'))return {jobs:[],more:false}
+    if(method.endsWith('.policy')){
+      if(args.change)rules.set(key,args.change)
+      return {enabled:true,excluded:rules.get(key)?.blocked?[[rules.get(key).install,'*']]:[]}
+    }
+    throw Error('unexpected')
+  }}
+  return {fleet,host,context,calls,plugins,installed,disposers,rules,src,rev}
+}
+
+test('discover the trusted local install source, not a random connected repository',async()=>{
+  const f=fixture(), source=await distributionFor(f.host,f.fleet)
+  assert.equal(source.identifier,f.src);assert.equal(source.revision,f.rev)
+  f.fleet.agents[0].connectionKind='remote'
+  assert.equal(await distributionFor(f.host,f.fleet),null)
+})
+
+test('checking a source during initial discovery refreshes the rows with the new source, without installing',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.plugins.clear()
+  let release,seen
+  const gate=new Promise(resolve=>{release=resolve})
+  const started=new Promise(resolve=>{seen=resolve})
+  f.host.requestProfile=async (...args)=>{
+    if(args[2].action==='list'){seen();await gate}
+    return call(...args)
+  }
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  const initial=runtime.scan();await started
+  runtime.settings.setSource(f.src)
+  const refresh=runtime.scan()
+  release();await Promise.all([initial,refresh])
+  assert.equal(runtime.rows()[0]?.state,'install')
+  assert.equal(runtime.rows()[0]?.review?.fields.identifier,f.src)
+  assert.equal(f.calls.filter(c=>c.args.action==='install').length,0)
+  f.disposers.forEach(d=>d())
+})
+
+test('a changed repository invalidates an old setup button before its next inspection',async()=>{
+  const f=fixture();f.plugins.clear()
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  runtime.settings.setSource(f.src);await runtime.scan()
+  const revision=runtime.revision();assert.equal(runtime.rows()[0].state,'install')
+  runtime.settings.setSource('https://example.org/different.git')
+  await runtime.apply(revision)
+  assert.equal(f.calls.filter(c=>c.args.action==='install').length,0)
+  f.disposers.forEach(d=>d())
+})
+
+test('new gateway, later profile, offline reconnect and disposal without automatic installs or duplicate approvals',async()=>{
+  const f=fixture();let rev=0
+  const client=createRuntime(f.host,f.context,()=>rev++)
+  await client.scan();assert.equal(client.rows()[0].state,'ready')
+  f.fleet.sources.push({connectionId:'other',installId:'west',label:'Laptop',reachable:true})
+  f.fleet.agents.push({connectionId:'other',connectionKind:'remote',connectionLabel:'Laptop',profile:'public',targetProfile:'tester'})
+  await client.scanIfChanged()
+  assert.equal(client.rows()[1].state,'install');assert.equal(f.plugins.size,1)
+  await Promise.all([client.apply(),client.apply()]);assert.equal(f.plugins.size,2)
+  assert.equal(f.calls.filter(c=>c.args.action==='install').length,1)
+  f.fleet.agents.push({...f.fleet.agents[1],profile:'another',targetProfile:'art'})
+  await client.scanIfChanged()
+  assert.equal(client.rows().filter(x=>x.selected).length,1)
+  await client.exclude('west',true)
+  assert.equal(f.rules.get('alpha-default').install,'west')
+  assert.equal(client.rows().filter(x=>x.selected).length,0)
+  f.fleet.sources[1].reachable=false;await client.scanIfChanged()
+  assert.equal(client.rows()[1].state,'offline')
+  f.fleet.sources[1].reachable=true;await client.scanIfChanged()
+  assert.equal(client.rows()[1].state,'excluded')
+  await client.exclude('west',false)
+  assert.equal(client.rows()[2].state,'install')
+  f.disposers.forEach(d=>d());const before=f.calls.length
+  await client.pump();assert.equal(f.calls.length,before);assert.ok(rev>0)
+})
+
+test('a missed exclusion reaches a returning profile, survives client restart and is never an auto-grant',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  let reject=true
+  const writes=[]
+  f.host.requestProfile=async (...args)=>{
+    if(args[1].endsWith('.policy') && args[2].change){
+      writes.push(args[2].change)
+      if(reject)throw Error('offline')
+    }
+    return call(...args)
+  }
+  const first=createRuntime(f.host,f.context,()=>{})
+  await first.scan();assert.deepEqual(await first.exclude('west',true),['Studio'])
+  assert.equal(first.settings.allows('west','tester'),false)
+  assert.equal(first.pendingPolicies(),1)
+  assert.equal(writes.length,1,'an explicit choice is not sent twice in one operation')
+  f.disposers.splice(0).forEach(d=>d());reject=false
+  const again=createRuntime(f.host,f.context,()=>{})
+  await again.scan();assert.deepEqual(f.rules.get('alpha-default'),{install:'west',blocked:true})
+  assert.equal(again.pendingPolicies(),0)
+  const prior=writes.length;await again.scan();assert.equal(writes.length,prior)
+  f.fleet.sources[0].reachable=false;await again.scanIfChanged()
+  f.fleet.sources[0].reachable=true;f.rules.clear();await again.scanIfChanged()
+  assert.deepEqual(f.rules.get('alpha-default'),{install:'west',blocked:true})
+  assert(writes.every(c=>c.blocked===true));assert(!f.calls.some(c=>c.args.action==='install'))
+  const later=createRuntime(f.host,{...f.context,storage:new Map()},()=>{})
+  await later.scan();assert.equal(later.settings.allows('west','tester'),false)
+  assert.equal(writes.length,prior+1)
+  f.disposers.forEach(d=>d())
+})
+
+test('pause is reconciled even when locally disabled, without relay, installer, or automatic re-enable',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  let paused=false,miss=true
+  const writes=[]
+  f.host.requestProfile=async (...args)=>{
+    if(!args[1].endsWith('.policy'))return call(...args)
+    const change=args[2].change
+    if(change){writes.push(change);if(miss)throw Error('offline');paused=change.enabled===false}
+    return {enabled:!paused,excluded:[]}
+  }
+  const c=createRuntime(f.host,f.context,()=>{})
+  await c.scan();await c.pump();await c.setEnabled(false);assert(!paused)
+  f.calls.length=0;miss=false;await c.scanIfChanged();assert(paused)
+  const prior=writes.length;await c.scanIfChanged();assert.equal(writes.length,prior)
+  assert(writes.every(c=>c.enabled===false));assert(!f.calls.some(c=>c.method.endsWith('.index') || c.args.action==='install'))
+  f.disposers.forEach(d=>d())
+})
+
+test('a late exclusion write cannot undo a more recent explicit choice on this Desktop',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  let arrived,release
+  const blocked=new Promise(r=>arrived=r),slow=new Promise(r=>release=r)
+  const writes=[]
+  f.host.requestProfile=async (...args)=>{
+    const change=args[2].change
+    if(change?.blocked){arrived();await slow}
+    if(change)writes.push(change.blocked)
+    return call(...args)
+  }
+  const c=createRuntime(f.host,f.context,()=>{})
+  c.settings.exclude('west',true)
+  const scanning=c.scan();await blocked
+  const lift=c.exclude('west',false)
+  await new Promise(resolve=>setImmediate(resolve));release()
+  await Promise.all([scanning,lift])
+  assert.deepEqual(writes,[true,false]);assert.equal(f.rules.get('alpha-default').blocked,false)
+  assert(c.settings.allows('west','default'))
+  f.disposers.forEach(d=>d())
+})
+
+test('only the excluded profile is repaired and a learned denial is never forwarded to another gateway',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.fleet.sources.push({connectionId:'away',installId:'other',label:'Away',reachable:true})
+  f.fleet.agents.push({connectionId:'away',connectionKind:'remote',profile:'id',targetProfile:'tester'})
+  f.plugins.set('other-tester',f.installed)
+  const writes=[],held=new Map([['base',[['remote','other']]],['away',[]]])
+  f.host.requestProfile=async (route,method,args)=>{
+    if(!method.endsWith('.policy'))return call(route,method,args)
+    const rules=held.get(route.connectionId)
+    if(args.change){writes.push([route.connectionId,args.change]);rules.push([args.change.install,args.change.target])}
+    return {enabled:true,excluded:structuredClone(rules)}
+  }
+  const c=createRuntime(f.host,f.context,()=>{})
+  c.settings.exclude('other',true,'tester');await c.scan();await c.scan()
+  assert.deepEqual(writes.map(r=>r[0]).sort(),['away','base'])
+  for(const [,change] of writes)assert.deepEqual(change,{install:'other',target:'tester',blocked:true})
+  assert(c.settings.allows('other','default'));assert(!c.settings.allows('other','tester'))
+  assert(!c.settings.allows('remote','other'));assert(!held.get('away').some(([i])=>i==='remote'))
+  f.disposers.forEach(d=>d())
+})
+
+test('a failed read after unblocking keeps the restriction visible and retries only the read',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.rules.set('alpha-default',{install:'west',blocked:true})
+  let unreadable=false
+  f.host.requestProfile=async (...args)=>{
+    if(unreadable && args[1].endsWith('.policy') && !args[2].change)throw Error('offline')
+    return call(...args)
+  }
+  const c=createRuntime(f.host,f.context,()=>{})
+  await c.scan();assert(!c.settings.allows('west','tester'))
+  unreadable=true
+  assert.deepEqual(await c.exclude('west',false),['Studio'])
+  assert(!c.settings.allows('west','tester'))
+  assert.equal(c.pendingPolicies(),1)
+  assert.equal(f.rules.get('alpha-default').blocked,false)
+  unreadable=false;await c.scanIfChanged()
+  assert(c.settings.allows('west','tester'));assert.equal(c.pendingPolicies(),0)
+  assert.deepEqual(f.calls.filter(c=>c.args.change).map(c=>c.args.change),[{install:'west',blocked:false}])
+  f.disposers.forEach(d=>d())
+})
+
+test('a client disposed during verification cannot finish an explicit permission grant',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  const c=createRuntime(f.host,f.context,()=>{})
+  await c.scan();await c.exclude('west',true);f.calls.length=0
+  f.host.requestProfile=async (...args)=>{
+    if(args[1].endsWith('.capabilities'))f.disposers.forEach(d=>d())
+    return call(...args)
+  }
+  await c.exclude('west',false)
+  assert(!f.calls.some(c=>c.args.change?.blocked===false))
+  assert.equal(f.rules.get('alpha-default').blocked,true)
+})
+
+test('papering over an unchanged roster never discards unsubmitted choices or reauthorizes a blocked profile',async()=>{
+  const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'other',targetProfile:'green'})
+  await client.scan();client.select(1,false)
+  const revision=client.revision()
+  await client.scan();assert.equal(client.rows()[1].selected,false)
+  assert.equal(client.revision(),revision)
+  f.rules.set('alpha-default',{install:'alpha',blocked:true})
+  await client.scan();assert.equal(client.settings.allows('alpha','default'),false)
+  assert.equal(client.rows().some(x=>x.selected),false)
+})
+
+test('a page of long-running jobs does not starve workers beyond the parallelism budget',async()=>{
+  const f=fixture(),call=f.host.requestProfile,seen=new Set(),sizes=[]
+  const jobs=Array.from({length:19},(_,i)=>({key:'job-'+i,state:'running',relay:true,protocol:2,parent_install:'alpha',
+    parent:'local-main',slot:i+1,install:'alpha',profile:'default',turn:1}))
+  f.host.requestProfile=async(r,m,p)=>{
+    if(m.endsWith('.index')){sizes.push(p.active);return {jobs,more:false}}
+    if(m.endsWith('.lease')){seen.add(p.key);return {job:null}}
+    return call(r,m,p)
+  }
+  const client=createRuntime(f.host,f.context,()=>{})
+  await client.scan()
+  for(let n=0;n<6;n++){
+    await client.pump(); await new Promise(resolve=>setImmediate(resolve))
+  }
+  assert.equal(seen.size,jobs.length)
+  assert.ok(sizes.includes(true),'subsequent pumps should not fetch the complete history')
+  f.disposers.forEach(d=>d())
+})
+
+test('approved roster handoff contains labels only and is limited to the visible coordinating profile',async()=>{
+  const f=fixture(),callbacks={}
+  f.context.onRequest=(n,cb)=>callbacks[n]=cb
+  f.fleet.sources.push({connectionId:'away',label:'Away',installId:'remote-id',reachable:true})
+  f.fleet.agents.push({connectionId:'away',connectionKind:'remote',connectionLabel:'Away',profile:'id',targetProfile:'test'})
+  const host={...f.host,state:{focusedSessionOwner:{get:()=>({connectionId:'base',profile:'default'})},focusedStoredSessionId:{get:()=> 'local-chat'}}}
+  const client=createRuntime(host,f.context,()=>{})
+  await client.scan()
+  const req={payload:{profile:'default',install:'alpha'},sessionId:'local-chat',windowShowsSession:true,windowServesProfile:true,signal:{aborted:false},decline:()=>null}
+  assert.equal(typeof callbacks.devices,'function')
+  assert.equal(callbacks.devices(req),null)
+  await client.apply()
+  assert.equal(callbacks.devices(req),null,'plugin setup alone does not opt into discovery')
+  client.shareLabels(true)
+  const reply=callbacks.devices(req)
+  assert.deepEqual(reply,[{label:'Studio',profiles:['default']},{label:'Away',profiles:['test']}])
+  assert.equal(callbacks.devices({...req,windowServesProfile:false}),null)
+  assert.equal(callbacks.devices({...req,payload:{profile:'default',install:'other'}}),null)
+  assert.equal(callbacks.devices({...req,sessionId:'other'}),null)
+  f.fleet.sources[1].label='https://gateway.invalid:8888'
+  await client.scan()
+  assert.deepEqual(callbacks.devices(req),[{label:'Studio',profiles:['default']}])
+  f.fleet.sources[1].label='Away'
+  await client.scan()
+  await client.exclude('remote-id',true)
+  assert.equal(callbacks.devices(req).length,1)
+  f.disposers.forEach(d=>d());assert.equal(callbacks.devices(req),null)
+})
+
+test('current-chat discovery offers only a card format, never the private roster or an implicit launch',async()=>{
+  const f=fixture(),hooks={}
+  f.fleet.sources.push({connectionId:'west',installId:'x',reachable:true,label:'NeverReveal'})
+  f.fleet.agents.push({connectionId:'west',profile:'research',targetProfile:'research',connectionKind:'remote',connectionLabel:'NeverReveal'})
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  await runtime.scan()
+  const draft={text:'Please delegate a packaging check to Studio.',attachments:[]}
+  const owner={profile:'default',connectionId:'base'}
+  assert.equal(typeof runtime.note,'function')
+  const withNote=runtime.note(draft,owner)
+  assert.equal(withNote.userText,draft.text);assert.equal(withNote.attachments,draft.attachments)
+  assert.ok(withNote.text.startsWith(draft.text));assert.match(withNote.text,/::linked-work/)
+  assert.doesNotMatch(withNote.text,/NeverReveal|research|alpha|test@example/)
+  assert.equal(runtime.note(withNote,owner),withNote)
+  for(const text of ['How does the network work?','/test Studio','Do not delegate to Studio.','My studio lamp is broken']){
+    const normal={text};assert.equal(runtime.note(normal,owner),normal)
+  }
+  runtime.settings.setEnabled(false);assert.equal(runtime.note(draft,owner),draft)
+  f.disposers.forEach(d=>d())
+})
+
+
+test('back link survives a new client and refuses stale or ambiguous routes and unrelated sessions',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.fleet.sources.push({connectionId:'new',installId:'beta',label:'Studio 2',reachable:true})
+  f.fleet.agents.push({connectionId:'new',profile:'renamed-id',targetProfile:'tester',connectionKind:'remote',connectionLabel:'Studio 2'})
+  f.plugins.set('beta-tester',f.installed)
+  const job={key:'abc',protocol:2,state:'delivered',parent_install:'alpha',parent:'local-origin',stored:'local-work',install:'beta',profile:'tester',title:'Review',slot:1,batch:'round'}
+  const known=[job]
+  f.host.requestProfile=async(r,m,p)=>m.endsWith('.index')?{jobs:r.connectionId==='base' && !p.active?known:[],more:false}:call(r,m,p)
+  const runtime=createRuntime(f.host,f.context,()=>{})
+  await runtime.scan();await runtime.pump()
+  assert.equal(typeof runtime.parentFor,'function')
+  const owner={profile:'renamed-id',connectionId:'new'}
+  const parent=()=>runtime.parentFor(owner,'local-work')
+  assert.equal(parent().stored,'local-origin');assert.equal(parent().label,'Studio')
+  assert.equal(parent().route.connectionId,'base')
+  assert.ok(!runtime.parentFor(owner,'local-sibling'));assert.ok(!runtime.parentFor({...owner,profile:'tester'},'local-work'))
+  f.fleet.sources[1].installId='another-machine';await runtime.scan();assert.ok(!parent())
+  f.fleet.sources[1].installId='beta';await runtime.scan();assert.equal(parent().stored,'local-origin')
+  runtime.settings.exclude('beta',true);assert.ok(!parent());runtime.settings.exclude('beta',false)
+  f.fleet.sources[0].reachable=false;await runtime.scan();assert.ok(!parent())
+  f.disposers.forEach(d=>d());assert.ok(!parent())
+})
+
+test('revoking label sharing closes active windows immediately, not just future setups',async()=>{
+  const f=fixture(),callbacks={}
+  f.context.onRequest=(n,cb)=>callbacks[n]=cb
+  f.host.state={focusedSessionOwner:{get:()=>({connectionId:'base',profile:'default'})},focusedStoredSessionId:{get:()=> 'local-chat'}}
+  const client=createRuntime(f.host,f.context,()=>{})
+  await client.scan();client.shareLabels(true)
+  const request={payload:{profile:'default',install:'alpha'},sessionId:'local-chat',windowShowsSession:true,windowServesProfile:true,signal:{aborted:false},decline:()=>null}
+  assert.equal(callbacks.devices(request).length,1)
+  f.fleet.sources[0].label='Renamed without re-approval'
+  await client.scan()
+  assert.equal(callbacks.devices(request),null)
+  client.shareLabels(true)
+  assert.equal(callbacks.devices(request)[0].label,'Renamed without re-approval')
+  client.settings.share(false)
+  assert.equal(callbacks.devices(request),null)
+  f.disposers.forEach(d=>d())
+})
+
+
+test('an interrupted install reconciles the exact reviewed revision and never replays automatically after a reload',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'later'})
+  const client=createRuntime(f.host,f.context,()=>{})
+  await client.scan();assert.equal(client.rows()[1].state,'install')
+  let persisted,finished
+  const started=new Promise(resolve=>{persisted=resolve}),pause=new Promise(resolve=>{finished=resolve})
+  f.host.requestProfile=async (...args)=>{
+    if(args[2].action==='install'){persisted();await pause}
+    return call(...args)
+  }
+  const installing=client.apply();await started
+  f.disposers.forEach(d=>d())
+  const replacement=createRuntime(f.host,f.context,()=>{})
+  await replacement.scan()
+  const [next]=replacement.rows().filter(r=>r.route.targetProfile==='later')
+  finished();await installing
+  assert.equal(next.state,'unconfirmed');assert.equal(next.selected,false)
+  await replacement.scan();assert.equal(replacement.rows()[1].state,'ready')
+  assert.equal(f.calls.filter(c=>c.args.action==='install').length,1)
+})
+
+test('declined setup is remembered after restarting and does not hide a different new profile',async()=>{
+  const f=fixture(),client=createRuntime(f.host,f.context,()=>{})
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'later'})
+  await client.scan();client.select(1,false);f.disposers.forEach(d=>d())
+  f.fleet.agents.push({...f.fleet.agents[0],profile:'fresh'})
+  const second=createRuntime(f.host,f.context,()=>{})
+  await second.scan();assert.equal(second.rows()[1].selected,false);assert.equal(second.rows()[2].selected,true)
+  await second.apply();assert.equal(f.plugins.has('alpha-later'),false);assert.equal(f.plugins.has('alpha-fresh'),true)
+})
+
+
+test('immediate reconciliation includes an interrupted review and removes it after reset',async()=>{
+  const f=fixture(),call=f.host.requestProfile
+  let records=[]
+  f.host.requestProfile=async(r,m,p)=>m.endsWith('.index')?{jobs:p.active?[]:records,more:false}:call(r,m,p)
+  const client=createRuntime(f.host,f.context,()=>{})
+  await client.scan();await client.pump()
+  records=[{key:'pending',state:'reserved',protocol:2,parent_install:'alpha',parent:'local-main',
+    batch:'sync-job-1',turn:1,profile:'test',install:'beta',slot:1}]
+  await client.pump(true,true);assert.equal(client.links()[0]?.state,'reserved')
+  records=[];await client.pump(true,true);assert.deepEqual(client.links(),[])
+})

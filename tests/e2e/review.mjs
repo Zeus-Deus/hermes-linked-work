@@ -1,0 +1,164 @@
+// Exercise the real compiled component and the host's exact React/Query versions.
+import { createRequire,registerHooks } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { execFileSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import {readFileSync,realpathSync} from 'node:fs'
+// A controlled component test, not a substitute for the two real Desktop clients.
+const {HERMES_CHECKOUT:stock,TEST_PYTHON:python}=process.env
+assert(stock && python,'Set HERMES_CHECKOUT and TEST_PYTHON in a disposable workspace')
+const src=path.resolve(process.env.TEST_PACKAGE || path.join(import.meta.dirname,'../..'))
+assert.equal(realpathSync(src),src)
+execFileSync(python,['-IB',path.join(import.meta.dirname,'../../scripts/package.py'),'--check-runtime',src])
+const load=createRequire(path.join(stock,'apps/desktop/package.json'))
+const {JSDOM}=load('jsdom'),dom=new JSDOM('<!doctype html><body></body>',{url:'https://test.invalid/'})
+Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,Node:dom.window.Node,MutationObserver:dom.window.MutationObserver})
+const React=load('react'),{render,fireEvent,waitFor,act,cleanup}=load('@testing-library/react')
+const {QueryClient,QueryClientProvider,useQuery}=load('@tanstack/react-query')
+const h=React.createElement, atom=v=>{const listeners=new Set();return {get:()=>v,set:n=>{v=n;for(const f of listeners)f()},subscribe:f=>{listeners.add(f);return()=>listeners.delete(f)}}}
+const useValue=a=>React.useSyncExternalStore(a.subscribe,a.get)
+const fleet={sources:[{label:'Laptop',connectionId:'c1',installId:'origin',reachable:true},{label:'Studio',connectionId:'c2',installId:'dest',reachable:true}],agents:[
+  {profile:'laptop/main',targetProfile:'default',connectionId:'c1',connectionLabel:'Laptop',connectionKind:'remote'},
+  {profile:'studio/main',targetProfile:'default',connectionId:'c2',connectionLabel:'Studio',connectionKind:'remote'},
+  {profile:'studio/test',targetProfile:'tester',connectionId:'c2',connectionLabel:'Studio',connectionKind:'remote'}]}
+const state={focusedStoredSessionId:atom('local-stable'),focusedSessionOwner:atom({connectionId:'c1',profile:'laptop/main'})}
+const calls=[],ticks=[],disposals=[],contributions=new Map(),denials=new Map()
+let outage=true,failedCatalog=false,failedBatch=false,failedPolicy=false,failedOrigin=false
+let pendingOrigin
+const host={state,agents:async()=>structuredClone(fleet),requestProfile:async (route,m,p)=>{
+ const install=fleet.sources.find(f=>f.connectionId===route.connectionId).installId
+ const profile=route.targetProfile
+ calls.push({install,m,profile,change:p.change})
+ if(m==='profiles.list')return {install_id:install}
+ if(m==='plugins.manage'){
+  assert.equal(p.action,'list')
+  if(outage && profile==='tester')throw Error('test cold boot')
+  if(failedOrigin && install==='origin')throw Error('origin probe unavailable')
+  return {plugins:[{name:'hermes-linked-work',key:'hermes-linked-work',version:'0.7.0',status:'enabled'}]}
+ }
+ if(m.endsWith('.capabilities'))return {install,profile,available:true,protocol:2,relay:true,workspace:1}
+ if(m.endsWith('.policy')){
+  if(failedPolicy && (p.change?install==='origin':profile==='tester'))throw Error('policy unavailable')
+  const receiver=JSON.stringify([install,profile])
+  if(p.change)denials.set(receiver,p.change.blocked?[[p.change.install,'*']]:[])
+  return {enabled:true,excluded:denials.get(receiver) || []}
+ }
+ if(m.endsWith('.batch') && failedBatch)throw Error('brief read unavailable')
+ if(m.endsWith('.batch') && pendingOrigin)await pendingOrigin.promise
+ if(m.endsWith('.batch') || m.endsWith('.index'))return {jobs:[],more:false}
+ if(m==='model.options' && failedCatalog)throw Error('catalog unavailable')
+ if(m==='model.options')return {providers:[{slug:'mock',models:['codex/gpt-6.3-astra-900k','venice/opus'],capabilities:{'codex/gpt-6.3-astra-900k':{reasoning_efforts:['high']}}}]}
+ throw Error('unexpected RPC '+m)
+}}
+const Switch=({checked,onCheckedChange,...props})=>h('input',{...props,type:'checkbox',role:'switch',checked,onChange:()=>onCheckedChange(!checked)})
+globalThis.sdk={host,useQuery,atom,useValue,Button:({variant,size,...props})=>h('button',props),Checkbox:()=>null,Switch,Input:'input',Codicon:()=>null,AgentOrb:()=>null}
+const sdk='export const {host,useQuery,atom,useValue,Button,Checkbox,Switch,Input,Codicon,AgentOrb}=globalThis.sdk;export const COMPOSER_AREAS={},TRANSCRIPT_DIRECTIVE_AREA="directives",SESSION_ROW_AREAS={},PALETTE_AREA="palette",APPROVAL_RESPOND_TIMEOUT_MS=14000;'
+const reactURL=pathToFileURL(load.resolve('react')).href
+const hooks=registerHooks({resolve(id,context,next){
+ if(id==='@hermes/plugin-sdk')return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(sdk)}
+ if(id==='react')return {shortCircuit:true,url:reactURL}
+ return next(id,context)
+}})
+const source=readFileSync(src+'/plugin.js','utf8')
+assert(source.startsWith('// Generated by node build.mjs.'))
+const plugin=(await import(pathToFileURL(src+'/plugin.js'))).default
+const ctx={storage:new Map(),setInterval:(fn,delay)=>ticks.push([fn,delay]),onDispose:fn=>disposals.push(fn),
+  register:row=>contributions.set(row.id,row),registerSettingsPage:row=>contributions.set('settings',row)}
+const client=new QueryClient({defaultOptions:{queries:{retry:false,gcTime:0}}})
+const proposal={id:'go',machine1:'Studio',task1:'Check the archive.',model1:'6.3 Astra',upstream1:'Codex',reasoning1:'high',context1:'extended'}
+try {
+ plugin.register(ctx)
+ const mount=attrs=>h(QueryClientProvider,{client},contributions.get('plan').data.render({attrs,sessionId:'local-stable'}))
+ const screen=render(mount(proposal)),selector=()=>screen.getByLabelText('Profile · Studio')
+ const button=()=>screen.getByRole('button',{name:'Start thread'})
+ await waitFor(()=>assert.equal(selector().value,''))
+ fireEvent.change(selector(),{target:{value:'tester'}})
+ await screen.findByText(/900k.*high/);assert(button().disabled)
+ assert.match(screen.container.textContent,/Cannot check this profile/)
+ const tick=ticks.find(([,delay])=>delay===20000)[0]
+ outage=false
+ await act(async()=>{tick()})
+ await waitFor(()=>assert(!screen.container.textContent.includes('Cannot check this profile')))
+ await waitFor(()=>assert.equal(selector().value,'tester','A recovered receiver must keep the original selection'),{timeout:800})
+ await waitFor(()=>assert(!button().disabled));console.log('Recovered original profile and requested model after transient outage.')
+ assert.equal(calls.filter(c=>c.m==='prompt.submit').length,0)
+ // Invalidate the inventory, holding the requested route unavailable this time.
+ failedCatalog=true
+ fleet.agents.push({...fleet.agents[2],profile:'studio/sound',targetProfile:'sound'})
+ await act(async()=>{tick()})
+ const retry=await screen.findByRole('button',{name:'Retry model lookup'})
+ assert.equal(selector().value,'tester')
+ assert(button().disabled,'A previous catalog cannot enable Start after the new lookup failed')
+ failedCatalog=false;fireEvent.click(retry)
+ await screen.findByText(/900k.*high/);await waitFor(()=>assert(!button().disabled))
+ // A failed parent read must pause launch, not forget the review or send again.
+ failedBatch=true
+ await act(async()=>{await client.invalidateQueries({queryKey:['hermes-linked-work','batch']})})
+ const tryAgain=await screen.findByRole('button',{name:'Try again'})
+ assert(!screen.queryByRole('button',{name:'Start thread'}) || button().disabled)
+ failedBatch=false;fireEvent.click(tryAgain)
+ await waitFor(()=>assert(!screen.queryByRole('button',{name:'Try again'})))
+ assert.equal(selector().value,'tester','A failed parent read must not discard the selected worker')
+ await waitFor(()=>assert(!button().disabled))
+ // Distinguish an unavailable origin probe from an identity change. A manual
+ // choice is a draft, not permission to start with a stale destination.
+ fireEvent.click(screen.getByRole('button',{name:/^Change model ·/}))
+ const model=()=>screen.getByRole('combobox',{name:/^Model ·/})
+ const override=JSON.stringify(['mock','venice/opus'])
+ fireEvent.change(model(),{target:{value:override}})
+ assert.equal(model().value,override)
+ failedOrigin=true;fleet.agents.pop()
+ await act(async()=>{tick()})
+ await screen.findByText(/Cannot check this profile/)
+ assert(!screen.queryByRole('button',{name:'Start thread'}))
+ const reads=calls.filter(c=>c.m.endsWith('.batch')).length
+ pendingOrigin=Promise.withResolvers();failedOrigin=false
+ await act(async()=>{tick()})
+ await waitFor(()=>assert(calls.filter(c=>c.m.endsWith('.batch')).length>reads,'Origin recovery needs a fresh read'))
+ assert(!screen.queryByRole('button',{name:'Start thread'}) || button().disabled,'The old read cannot authorize a launch')
+ await act(async()=>{pendingOrigin.resolve();pendingOrigin=null})
+ await screen.findByRole('button',{name:'Start thread'})
+ assert.equal(selector().value,'tester','A transient origin probe discarded the selected worker')
+ await waitFor(()=>assert.equal(model().value,override))
+ await waitFor(()=>assert(!button().disabled))
+ fireEvent.change(model(),{target:{value:'default'}})
+ assert.equal(model().value,'default');assert(!button().disabled)
+ fleet.sources[1].installId='replaced'
+ await act(async()=>{tick()})
+ await waitFor(()=>assert(calls.some(c=>c.install==='replaced' && c.m.endsWith('.policy'))))
+ await waitFor(()=>assert.equal(selector().value,'','An installation substitution must reset the review'))
+ assert(button().disabled)
+ fireEvent.change(selector(),{target:{value:'tester'}});await waitFor(()=>assert(!button().disabled))
+ screen.rerender(mount({...proposal,task1:'A different task.'}))
+ await screen.findByText('A different task.',{selector:'div'})
+ assert.equal(selector().value,'','A different task must not inherit the previous choice')
+ assert.equal(calls.filter(c=>c.m==='prompt.submit').length,0)
+ // A single eligible route is preselected, but cannot follow a label to a new machine.
+ screen.rerender(mount({...proposal,profile1:'tester',title1:'Single target'}))
+ await screen.findByText('Single target');await waitFor(()=>assert(!button().disabled))
+ assert.equal(selector().value,'tester')
+ fleet.sources[1].installId='third'
+ await act(async()=>{tick()})
+ await waitFor(()=>assert(calls.some(c=>c.install==='third' && c.m.endsWith('.policy'))))
+ await waitFor(()=>assert.equal(selector().value,''))
+ assert(button().disabled)
+ assert(!calls.some(c=>c.m==='prompt.submit' || c.m.endsWith('.begin') || c.m==='session.create'))
+ console.log('Verified review recovery, failed catalog, replacement installs, changed task and no submissions.')
+ screen.rerender(h(QueryClientProvider,{client},contributions.get('settings').render()))
+ const toggle=()=>screen.getByRole('switch',{name:'Use Studio'})
+ // Block, then let one gateway miss the lift while a different one misses a read.
+ fireEvent.click(toggle());await waitFor(()=>assert(!toggle().disabled && !toggle().checked))
+ failedPolicy=true;fireEvent.click(toggle())
+ await waitFor(()=>assert(!toggle().disabled))
+ await screen.findByText('Permissions unconfirmed')
+ assert.match(screen.container.textContent,/Could not confirm on Laptop/,'Another pending check must not hide a missed grant')
+ const before=calls.filter(c=>c.change?.blocked===false)
+ assert(before.some(c=>c.install==='origin'))
+ assert.deepEqual(denials.get(JSON.stringify(['origin','default'])),[['third','*']])
+ failedPolicy=false;fireEvent.click(screen.getByRole('button',{name:'Check now'}))
+ await waitFor(()=>assert(!screen.queryByText('Permissions unconfirmed')))
+ assert.equal(toggle().checked,false,'A missed grant must still be a restriction')
+ assert.deepEqual(calls.filter(c=>c.change?.blocked===false),before)
+ console.log('PASS independent policy failures visible; refresh does not grant access.')
+} finally {cleanup();disposals.forEach(f=>f());hooks.deregister();client.clear();dom.window.close()}
