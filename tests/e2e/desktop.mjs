@@ -450,7 +450,10 @@ async function setup(box,studio,revision){
     await page.getByLabel('Select Console · extra',{exact:true}).waitFor({timeout:120000})
     assert(!fs.existsSync(consoleBox.box.hermesHome+'/profiles/extra/plugins/hermes-linked-work/plugin.yaml'))
     await page.getByText('3 devices · 6 profiles · 5 ready',{exact:true}).waitFor({timeout:95000})
-    await region.getByText(/Ready/).nth(4).waitFor()
+    // The restart replaced the page that owned the initial setup locator.
+    const current=page.getByRole('region',{name:'Linked Work setup',exact:true})
+    await current.getByText(/^Ready/).nth(4).waitFor()
+    assert.equal(await current.getByText(/^Ready/).count(),5)
     verifyRevision(consoleBox.box.hermesHome,revision)
     console.log('PASS automatic setup off: five existing profiles still ready, new profile untouched.')
     assert.equal(sequence().length,6)
