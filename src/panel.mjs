@@ -142,40 +142,22 @@ function ThreadBack({runtime,registry,close}) {
 }
 
 function EverywhereSwitch({runtime}) {
-  const [preview,setPreview]=useState(null),[checking,setChecking]=useState(false)
   const [problem,setProblem]=useState('')
-  const grant=runtime.everywhere(),review=preview?.review
-  const toggle=async on=>{
-    setProblem('');setPreview(null)
-    try {
-      if(!on){runtime.disableEverywhere();return}
-      setChecking(true);setPreview(await runtime.reviewEverywhere())
-    } catch {setProblem('Could not verify the package. Check your local connection and the plugin source in Advanced.')}
-    finally {setChecking(false)}
-  }
-  const confirm=async()=>{
-    setPreview(null)
-    try {await runtime.enableEverywhere(preview)}
-    catch {setProblem('Could not save this decision. Check settings and review again.')}
-  }
+  const grant=runtime.everywhere(),preparing=runtime.preparingEverywhere()
   const label='Automatically enable everywhere'
+  const detail=grant?`Release ${grant.sha.slice(0,10)} · Turning this off stops future setup. Existing profiles stay enabled.`:
+    preparing?'Checking profiles and verifying the release in the background. Turn off to cancel.':
+      'Install and enable this release on all current and future profiles and gateways. Skipped and disabled profiles stay off.'
+  const toggle=on=>{
+    setProblem('')
+    if(on)void runtime.startEverywhere()
+    else try {runtime.disableEverywhere()} catch {setProblem('Could not turn off automatic setup.')}
+  }
+  const error=problem || runtime.setupProblem()
   return h('div',null,
-    h('div',{style:flatRow},title(label,checking?'Verifying the release…':grant?
-      `On for current and future profiles · ${grant.sha.slice(0,10)}. Turn off to stop future setup.`:
-      'Set up Linked Work on existing and new profiles, including devices you connect later.'),
-      h(Switch,{'aria-label':label,checked:!!grant,disabled:!grant && (checking || runtime.busy() || !!preview),
-        onCheckedChange:v=>void toggle(v)})),
-    problem && h('p',{role:'alert',style:note},problem),
-    review && !grant && h('section',{'aria-label':'Confirm automatic setup',style:{...panelBox,padding:16,marginTop:0}},
-      h('strong',null,'Enable on current and future devices?'),
-      h('p',{style:{marginBlock:8}},'This Desktop will install and enable the release below without asking again, including on new gateways and when devices reconnect. Only continue if you manage these devices.'),
-      h('div',{style:{...note,marginBlock:10}},
-        h('div',null,review.fields.identifier || 'Hermes catalog · '+review.fields.catalog_name),
-        h('code',null,review.sha),
-        review.capabilities.length>0 && h('div',null,'Capabilities: ',review.capabilities.join(', '))),
-      h('p',{style:note},'Skipped, excluded and inactive profiles stay off. This replaces per-device setup rules. No automatic updates, file sharing or permission changes.'),
-      h('div',{style:{...flex,marginTop:14,justifyContent:'flex-end'}},ghost('Cancel',()=>setPreview(null)),
-        h(Button,{size:'sm',disabled:runtime.busy(),onClick:()=>void confirm()},'Enable everywhere'))))
+    h('div',{style:flatRow},title(label,detail),
+      h(Switch,{'aria-label':label,checked:!!grant || preparing,onCheckedChange:toggle})),
+    error && h('p',{role:'alert',style:note},error))
 }
 
 function ProfileSummary({runtime}) {

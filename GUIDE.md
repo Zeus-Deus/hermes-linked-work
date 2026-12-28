@@ -1,6 +1,6 @@
 # Linked Work · operator guide
 
-**0.10.0 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
+**0.10.1 preview for Hermes Desktop.** Start in the chat you want to get the answers. There is no separate coordinator profile to configure. The gateway that owns this conversation keeps its history; a worker gets a new conversation on the device and profile you choose.
 
 ## Install from GitHub
 
@@ -18,9 +18,9 @@ Use a current Hermes Desktop and gateways with plugin management, profile routin
 
 **Footer:** Hover over the merge icon for a quick look. Click to keep it open, then choose **Open settings**. Amber means there are profiles or connection issues to review. Press Escape to close. Desktop controls the order: drag the icon beside your workspace if you prefer. You can also use **Ctrl+K → Manage linked devices**.
 
-**Automatically enable everywhere** is off by default. Turn it on and confirm **Enable everywhere** once on a Desktop with a verified local source. This approves installing and enabling that release on every eligible profile, including new profiles, devices you connect later, and offline devices as they reconnect. Only use this option if you manage all those gateways. Keep this Desktop running and connected. The switch replaces earlier per-device automatic setup rules, not device exclusions.
+**Automatically enable everywhere** is off by default. Turn it on once. The switch responds immediately, even while profiles are being checked. You can leave Settings while Desktop verifies the release. If verification fails, the switch turns off with an explanation. Turning it on approves installing and enabling that release on every eligible profile, including new profiles, devices you connect later, and offline devices as they reconnect. Only use this option if you manage all those gateways. Keep this Desktop running and connected. The switch replaces earlier per-device automatic setup rules, not device exclusions.
 
-The source, release and capabilities must match. Explicitly disabled, skipped or excluded profiles stay off. If a copy is already installed but inactive, enable it manually under **Profiles and devices**: the gateway cannot check its status and enable it in a single operation. Removed or unconfirmed installs also require review. There are no automatic updates. To approve a different release, update your coordinator, then turn the switch off and on and review the new release. Turning it off stops future setup without uninstalling anything. Device-name sharing, file reviews, credentials and worker command permissions are separate.
+The source, release and capabilities must match. Explicitly disabled, skipped or excluded profiles stay off. If a copy is already installed but inactive, enable it manually under **Profiles and devices**: the gateway cannot check its status and enable it in a single operation. Removed or unconfirmed installs also require review. There are no automatic updates. To approve a different release, update your coordinator, then turn the switch off and on to verify the new release. Turning it off stops future setup without uninstalling anything. Device-name sharing, file reviews, credentials and worker command permissions are separate.
 
 | If you see… | What to do |
 | --- | --- |

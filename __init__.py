@@ -72,7 +72,7 @@ def register(ctx):
     def capability(params, *, session_id=None, **_):
         revision = _public_revision() if params.get('installation') is True else None
         return {**({'public_revision': revision} if revision else {}),
-                'install':install, 'profile':profile, 'relay':True, 'protocol':2, 'version':'0.10.0',
+                'install':install, 'profile':profile, 'relay':True, 'protocol':2, 'version':'0.10.1',
                 'available':runner.permits(install,profile),
                 'workspace':int(os.name=='posix' and os.open in os.supports_dir_fd and hasattr(os,'O_NOFOLLOW')),
                 'peers':[{'install':i,'profile':p} for i,p in runner.peers]}

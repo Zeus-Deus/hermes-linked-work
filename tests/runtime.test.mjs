@@ -143,7 +143,12 @@ test('everywhere: one confirmation covers current, later, reconnecting and new g
   await again.scan();await again.scan()
   assert.deepEqual(f.installs().sort(),['new-default','offline-tester','west-default','west-sound'])
   assert(!f.calls.some(c=>c.args.change || c.method==='prompt.submit'));assert.deepEqual(again.shared(),[])
-  again.disableEverywhere();f.add('later');await again.scan();assert.equal(f.installs().length,4)
+  const before=structuredClone(f.plugins),last=f.calls.length
+  again.disableEverywhere();f.add('later');f.add('west','later');await again.scan()
+  assert.equal(f.installs().length,4)
+  assert.deepEqual(f.plugins,before)
+  assert(again.settings.enabled())
+  assert(!f.calls.slice(last).some(c=>c.args.change || ['toggle','uninstall','update'].includes(c.args.action)))
 })
 
 for(const explicit of [true,false])test('everywhere: no unconditional toggles on inactive code, manual source '+explicit,async()=>{
@@ -197,6 +202,46 @@ for(const reason of ['skipped','excluded','capabilities','source','revision','re
     await createRuntime(f.host,f.context,()=>{}).scan();await c.scan()
     assert.equal(attempts,['removed','timeout'].includes(reason)?1:0)
     if(reason==='revoked')assert.equal(c.everywhere(),undefined)
+  })
+
+test('everywhere: a cancelled slow review cannot replace the next confirmation',async()=>{
+  const f=allDevices(),c=f.client,call=f.host.requestProfile
+  await c.scan()
+  const gate=Promise.withResolvers(),started=Promise.withResolvers()
+  f.host.requestProfile=async(r,m,p)=>{
+    if(p.action==='inspect'){started.resolve();await gate.promise}
+    return call(r,m,p)
+  }
+  const slow=c.reviewEverywhere().catch(()=>null)
+  await started.promise;f.host.requestProfile=call
+  const latest=await c.reviewEverywhere()
+  gate.resolve();await slow
+  assert(!c.everywhere());await c.enableEverywhere(latest)
+  assert.equal(c.everywhere().sha,f.rev)
+})
+
+for(const mode of ['on','off','source change','other window','unload','failed verification'])
+  test('one-click setup while discovery is pending: '+mode,async()=>{
+    const f=allDevices(),c=f.client,call=f.host.requestProfile
+    f.add('west')
+    const gate=Promise.withResolvers(),started=Promise.withResolvers()
+    f.host.requestProfile=async(r,m,p)=>{
+      if(p.action==='list' && r.connectionId==='west'){started.resolve();await gate.promise}
+      if(mode==='failed verification' && p.action==='inspect' && r.connectionId==='base')return {ok:false}
+      return call(r,m,p)
+    }
+    const scan=c.scan();await started.promise
+    assert.equal(typeof c.startEverywhere,'function')
+    const start=c.startEverywhere()
+    assert(c.preparingEverywhere());assert(!c.everywhere());assert.deepEqual(f.installs(),[])
+    if(mode==='off')c.disableEverywhere()
+    if(mode==='other window')createRuntime(f.host,f.context,()=>{}).disableEverywhere()
+    if(mode==='source change')c.settings.setSource('https://other.example/repo')
+    if(mode==='unload')f.disposers.forEach(d=>d())
+    gate.resolve();await Promise.all([scan,start])
+    assert(!c.preparingEverywhere());assert.equal(!!c.everywhere(),mode==='on')
+    assert.deepEqual(f.installs(),mode==='on'?['west-default']:[])
+    if(mode==='failed verification')assert(c.setupProblem())
   })
 
 test('everywhere: a second window turning off invalidates an outstanding confirmation',async()=>{

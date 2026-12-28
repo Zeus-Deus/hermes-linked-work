@@ -187,11 +187,44 @@ export function createRuntime(host,context,changed,files) {
     if(storage.set(scopeKey,value)===false)throw Error('Could not save automatic setup.')
     launches.clear();starting.clear();changed()
   }
-  state.disableEverywhere=()=>saveScope({id:crypto.randomUUID()})
+  // A click is the decision. Keep the pending state outside Settings so
+  // navigating away doesn't cancel it. Only a verified pin can authorize writes.
+  let preparing,setupProblem=''
+  state.preparingEverywhere=()=>!!preparing && preparing===scopeDecision()?.id
+  state.setupProblem=()=>setupProblem
+  state.disableEverywhere=()=>{
+    preparing=undefined;setupProblem=''
+    saveScope({id:crypto.randomUUID()})
+  }
+  state.startEverywhere=async()=>{
+    if(!alive || !settings.enabled() || everywhere() || state.preparingEverywhere())return
+    const id=crypto.randomUUID(),source=sourceKey(),policy=policyKey()
+    const current=()=>alive && preparing===id && scopeDecision()?.id===id
+    preparing=id;setupProblem=''
+    try {
+      saveScope({id})
+      // Share discovery already in flight rather than requiring a second click.
+      if(scanning || applying)await (scanning || applying)
+      if(!current())return
+      if(source!==sourceKey() || policy!==policyKey())throw Error('Settings changed')
+      if(!settled())await scan()
+      if(!current())return
+      if(source!==sourceKey() || policy!==policyKey())throw Error('Settings changed')
+      const verified=await state.reviewEverywhere()
+      if(current())await state.enableEverywhere(verified)
+    } catch {
+      if(alive && preparing===id && (scopeDecision()?.id===id || !scopeDecision()))
+        setupProblem='Automatic setup is off. Check your connections, permissions and plugin source, then try again.'
+    } finally {
+      if(preparing===id){preparing=undefined;if(alive)changed()}
+    }
+  }
   const settled=()=>alive && !failed && !lagging.size && settings.enabled() && !state.busy() &&
     inspectedSource===sourceKey() && inspectedPolicy===policyKey()
-  let offer
+  let offer,reviewId=0
   state.reviewEverywhere=async()=>{
+    const request=++reviewId
+    offer=null
     if(!settled())throw Error('Check the connected profiles first.')
     const generation=scopeDecision()?.id,sourceChoice=sourceKey(),policy=policyKey()
     const source=settings.source() || await distributionFor(host,snapshot)
@@ -204,6 +237,7 @@ export function createRuntime(host,context,changed,files) {
     const review=await checkPackage(host,local,source)
     if(!review || review.notice)throw Error('Cannot verify this release. Check the source in Advanced.')
     const digest=await fingerprint(review)
+    if(request!==reviewId)throw Error('Review superseded.')
     const preview={review}
     offer={preview,generation,sourceChoice,policy,digest,sha:review.sha}
     return preview

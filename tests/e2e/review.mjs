@@ -222,6 +222,39 @@ try {
  assert(master && !master.checked,'One opt-in switch should be visible without expanding settings')
  const disclosure=screen.getByText('Profiles and devices')
  assert.equal(disclosure.closest('details').open,false)
+ // Hold one worker's inventory while the settings page is already mounted.
+ const originalRequest=host.requestProfile,slow=Promise.withResolvers(),checking=Promise.withResolvers()
+ const revision='d'.repeat(40),inspections=[]
+ fleet.agents[0].connectionKind='local'
+ host.requestProfile=async(route,m,p)=>{
+   if(m==='plugins.manage' && p.action==='inspect'){
+     inspections.push(route.profile)
+     return {ok:true,agent:true,agent_name:'hermes-linked-work',sha:revision}
+   }
+   if(m==='plugins.manage' && p.action==='list' && route.targetProfile==='tester'){
+     checking.resolve();await slow.promise
+   }
+   const result=await originalRequest(route,m,p)
+   if(m==='plugins.manage' && p.action==='list' && route.connectionId==='c1')
+     return {plugins:result.plugins.map(row=>({...row,installed_source:'https://example.org/linked.git',installed_sha:revision}))}
+   return result
+ }
+ await act(async()=>{tick();await checking.promise})
+ assert.match(disclosure.parentElement.textContent,/Checking/)
+ assert(!master.disabled,'The switch should accept a click while profiles are being checked')
+ fireEvent.click(master)
+ assert(master.checked,'A single click must turn on the switch during a slow check')
+ assert(!screen.queryByRole('region',{name:'Confirm automatic setup'}))
+ assert(!screen.queryByRole('button',{name:'Enable everywhere'}))
+ assert(!ctx.storage.get('everywhere-v1')?.digest)
+ fireEvent.click(master);assert(!master.checked)
+ await act(async()=>{slow.resolve()})
+ await waitFor(()=>assert(!disclosure.parentElement.textContent.includes('Checking')))
+ assert(!master.checked && !ctx.storage.get('everywhere-v1')?.digest)
+ assert(!inspections.includes('laptop/main'),'Turning off during discovery cancels pending setup')
+ host.requestProfile=originalRequest;fleet.agents[0].connectionKind='remote'
+ await act(async()=>{tick()})
+ console.log('PASS immediate switch during discovery, no popup, off cancels pending setup.')
  fireEvent.click(disclosure)
  assert.equal(disclosure.closest('details').open,true)
  fireEvent.click(screen.getByText('Advanced'))
@@ -246,6 +279,8 @@ try {
  console.log('PASS independent policy failures visible; refresh does not grant access.')
  assert.deepEqual(links.get(),[]);assert.deepEqual(client.getQueryData(linkKey),[])
  console.log('PASS older work, late Activity mount, native grouping and replacement identity cleanup.')
+ // Independent legacy case: this profile has never used the global switch.
+ ctx.storage.delete('everywhere-v1')
  fleet.sources[0].label='Studio'
  fleet.agents[0].connectionLabel='Studio'
  ctx.storage.set('future-profiles-v1-origin',{id:'left',sha:'a'.repeat(40)})
